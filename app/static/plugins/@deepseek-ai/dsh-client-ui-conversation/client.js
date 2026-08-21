@@ -7053,6 +7053,7 @@ window.__ModuleLoader__.load({
 		//#endregion
 		//#region lib/types/client/skeleton/ConversationRoot.js
 		function ConversationRoot({ sessionId, useSession, useSessions, useWorkspaces, useInput, useComposerBlock, renderSlot, renderSlotChain, selectWorkspace, t }) {
+			const saasProjectMode = globalThis.__PYTHON_HARNESS__ === true;
 			const openState = useSession((s) => s.openState);
 			const composerPhase = useSession((s) => s.composerPhase);
 			const pending = useSession((s) => s.pending) ?? [];
@@ -7096,35 +7097,31 @@ window.__ModuleLoader__.load({
 			const chipTitle = pendingWorkspace?.title ?? (sessionId === void 0 ? void 0 : sessionWorkspace?.title ?? (workspaces.phase === "ready" || cwd === void 0 || cwd === "" ? void 0 : workspaceLabel(cwd)));
 			const heroWorkspaceRow = (0, react_jsx_runtime.jsxs)("div", {
 				className: ConversationRoot_module_css_default.heroWorkspaceRow,
-				children: [
-					(0, react_jsx_runtime.jsx)(WorkspaceChip, {
-						buttonRef: pickerAnchor,
-						label: chipTitle,
-						menuOpen: pickerOpen,
-						onClick: () => {
-							setPickerOpen((open) => !open);
-						},
-						t
-					}),
-					renderSlot("conversation.hero.workspace", {
-						open: pickerOpen,
-						anchorRef: pickerAnchor,
-						selectedId: pendingWorkspaceId ?? sessionWorkspace?.workspaceId,
-						onPick: (workspaceId) => {
-							setPickerOpen(false);
-							setPendingWorkspaceId(workspaceId);
-							selectWorkspace(workspaceId).catch(() => {
-								setPendingWorkspaceId((current) => current === workspaceId ? void 0 : current);
-							});
-						},
-						onClose: () => {
-							setPickerOpen(false);
-						}
-					}),
-					renderSlot("conversation.hero.agentPreset", {})
-				]
+				children: [!saasProjectMode && (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [(0, react_jsx_runtime.jsx)(WorkspaceChip, {
+					buttonRef: pickerAnchor,
+					label: chipTitle,
+					menuOpen: pickerOpen,
+					onClick: () => {
+						setPickerOpen((open) => !open);
+					},
+					t
+				}), renderSlot("conversation.hero.workspace", {
+					open: pickerOpen,
+					anchorRef: pickerAnchor,
+					selectedId: pendingWorkspaceId ?? sessionWorkspace?.workspaceId,
+					onPick: (workspaceId) => {
+						setPickerOpen(false);
+						setPendingWorkspaceId(workspaceId);
+						selectWorkspace(workspaceId).catch(() => {
+							setPendingWorkspaceId((current) => current === workspaceId ? void 0 : current);
+						});
+					},
+					onClose: () => {
+						setPickerOpen(false);
+					}
+				})] }), renderSlot("conversation.hero.agentPreset", {})]
 			});
-			const inert = sessionId === void 0 || hero && chipTitle === void 0;
+			const inert = sessionId === void 0 || !saasProjectMode && hero && chipTitle === void 0;
 			const inputBar = renderSlot("conversation.composer.bar", {
 				variant: hero ? "hero" : "composer",
 				...inert ? {

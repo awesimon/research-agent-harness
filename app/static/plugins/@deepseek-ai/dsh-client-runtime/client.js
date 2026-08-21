@@ -9937,6 +9937,23 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 					console.warn("new session failed:", reason);
 				});
 			}
+			/** Open or create the unassociated blank session used by the SaaS Recent group. */
+			startRecentSession() {
+				const workspace = this.list.getSnapshot();
+				const sessions = this.sessions.list.getSnapshot();
+				if (workspace.baselinesReady) {
+					const grouped = new Set(workspace.items.flatMap((item) => item.sessionIds));
+					for (const id of sessions.ids) if (sessions.byId[id]?.blank === true && !grouped.has(id) && !workspace.archivedSessionIds.includes(id)) {
+						this.sessions.open(id);
+						return;
+					}
+				}
+				this.sessions.create({}).then((sessionId) => {
+					this.sessions.open(sessionId);
+				}, (reason) => {
+					console.warn("new recent session failed:", reason);
+				});
+			}
 			/**
 			* Register an existing path as a Workspace.
 			* @param input - the Host create payload.

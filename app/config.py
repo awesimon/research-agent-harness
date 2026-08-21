@@ -91,9 +91,9 @@ class Settings:
                     ),
                 )
             ),
-            ncbi_email=os.getenv("NCBI_EMAIL", "agentic-rag-harness@example.com"),
+            ncbi_email=os.getenv("NCBI_EMAIL", "research-agent-harness@example.com"),
             ncbi_api_key=os.getenv("NCBI_API_KEY") or None,
             arxiv_contact_email=os.getenv(
-                "ARXIV_CONTACT_EMAIL", "agentic-rag-harness@example.com"
+                "ARXIV_CONTACT_EMAIL", "research-agent-harness@example.com"
             ),
         )

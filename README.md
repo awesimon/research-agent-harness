@@ -1,8 +1,8 @@
-# EvidenceMesh Agent Harness
+# Research Agent Harness
 
 > Build agents that research, reason, trace, and cite.
 
-EvidenceMesh is a plugin-driven **agent harness** for multi-source research and
+Research Agent Harness is a plugin-driven **agent harness** for multi-source research and
 evidence-grounded answers. It provides the execution loop, tool orchestration,
 durable state, streaming events, citation validation, and a DeepSeek-inspired
 web interface that an agentic RAG application needs in production.
@@ -11,10 +11,10 @@ It is designed as a foundation rather than a single-purpose chatbot: add a
 retrieval connector, describe its routing metadata, and let the harness expose
 it through the same traceable tool protocol.
 
-## Why EvidenceMesh
+## Why Research Agent Harness
 
 Most RAG demos stop at “retrieve some chunks and ask a model to summarize
-them.” EvidenceMesh treats the surrounding runtime as a first-class system:
+them.” Research Agent Harness treats the surrounding runtime as a first-class system:
 
 - the **Agent Harness** controls turns, tool budgets, timeouts, concurrency,
   retries, graceful finalization, and model protocol adapters;
@@ -110,7 +110,7 @@ attribution and the MIT notice are in `frontend/THIRD_PARTY_NOTICES.md`.
 ## Run
 
 ```bash
-cd agentic-rag-harness
+cd research-agent-harness
 uv sync --extra dev
 cp .env.example .env
 ```

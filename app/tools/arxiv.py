@@ -59,7 +59,7 @@ class ArxivSearchTool:
                         "sortOrder": "descending",
                     },
                     headers={
-                        "User-Agent": f"agentic-rag-harness/0.1 ({self.contact_email})",
+                        "User-Agent": f"research-agent-harness/0.1 ({self.contact_email})",
                         "Accept": "application/atom+xml",
                     },
                     timeout=8,
@@ -83,7 +83,7 @@ class ArxivSearchTool:
                         "size": params.max_results,
                     },
                     headers={
-                        "User-Agent": f"agentic-rag-harness/0.1 ({self.contact_email})",
+                        "User-Agent": f"research-agent-harness/0.1 ({self.contact_email})",
                         "Accept": "text/html",
                     },
                     timeout=28,

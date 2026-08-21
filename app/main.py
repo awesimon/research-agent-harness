@@ -168,7 +168,7 @@ def create_app(
         store.close()
 
     app = FastAPI(
-        title="Agentic RAG Harness",
+        title="Research Agent Harness",
         version="0.1.0",
         lifespan=lifespan,
     )

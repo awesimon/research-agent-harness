@@ -1,0 +1,32 @@
+cases:
+  - id: rag_definition
+    message: 用一句话说明什么是 RAG，并引用其奠基论文。
+    require_sources: true
+    response_mode: concise
+    expected_tools: []
+    expected_any_tools: [arxiv_search, openalex_search]
+    allowed_tools: [openalex_search, arxiv_search]
+    max_latency_seconds: 30
+
+  - id: hyaluronic_earliest
+    message: 查找三篇较早讨论透明质酸（hyaluronic acid）的可核验文献，按发表时间排序，并说明“最早”受数据库覆盖范围限制。
+    require_sources: true
+    response_mode: research
+    expected_tools: [ncbi_pubmed_search]
+    allowed_tools: [ncbi_pubmed_search, openalex_search]
+    max_latency_seconds: 45
+
+  - id: cross_domain_rag
+    message: 比较 agentic RAG 在通用 AI 研究与生物医学研究中的应用证据，分别引用预印本和 PubMed 来源。
+    require_sources: true
+    response_mode: research
+    expected_tools: [arxiv_search, ncbi_pubmed_search]
+    allowed_tools: [openalex_search, arxiv_search, ncbi_pubmed_search]
+    max_latency_seconds: 75
+
+  - id: direct_explanation
+    message: 简洁解释向量检索和关键词检索的差异；没有证据时明确说明这是一般性解释。
+    require_sources: false
+    response_mode: concise
+    expected_tools: []
+    max_latency_seconds: 15

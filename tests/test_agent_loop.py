@@ -1,0 +1,410 @@
+import asyncio
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from app.db import SQLiteStore
+from app.harness.context import ContextCompiler
+from app.harness.loop import AgentHarness
+from app.harness.skills import SkillManager
+from app.harness.tools import ToolRegistry, ToolSpec
+from app.models import (
+    Evidence,
+    LLMResponse,
+    SourceLocator,
+    ToolCall,
+    ToolExecutionResult,
+)
+
+
+class SearchInput(BaseModel):
+    query: str = Field(min_length=1)
+
+
+class FakeLLM:
+    def __init__(self):
+        self.calls = 0
+
+    async def complete(self, messages, tools):
+        self.calls += 1
+        if self.calls == 1:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(id="tool_1", name="demo_search", arguments={"query": "agentic rag"})
+                ],
+                stop_reason="tool_use",
+                usage={"input_tokens": 10, "output_tokens": 5},
+            )
+        return LLMResponse(
+            content="The evaluation improved accuracy by 18%. [[cite:ev_demo]]",
+            stop_reason="end_turn",
+            usage={"input_tokens": 20, "output_tokens": 8},
+        )
+
+
+class TurnBudgetLLM:
+    def __init__(self):
+        self.calls = 0
+        self.final_turn_had_tools = True
+
+    async def complete(self, messages, tools):
+        self.calls += 1
+        if self.calls < 3:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=f"tool_{self.calls}",
+                        name="demo_search",
+                        arguments={"query": "agentic rag"},
+                    )
+                ],
+                stop_reason="tool_use",
+            )
+        self.final_turn_had_tools = bool(tools)
+        return LLMResponse(
+            content="I did not finish the sourced answer.",
+            stop_reason="end_turn",
+        )
+
+
+class ToolBudgetLLM:
+    def __init__(self):
+        self.calls = 0
+
+    async def complete(self, messages, tools):
+        self.calls += 1
+        if self.calls == 1:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="over_budget_tool",
+                        name="demo_search",
+                        arguments={"query": "agentic rag"},
+                    )
+                ],
+                stop_reason="tool_use",
+            )
+        assert tools == []
+        return LLMResponse(content="", stop_reason="end_turn")
+
+
+class ToolHungryLLM:
+    def __init__(self):
+        self.tools_seen = None
+
+    async def complete(self, messages, tools):
+        self.tools_seen = tools
+        if tools:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(id="unwanted", name="demo_search", arguments={"query": "event sourcing"})
+                ]
+            )
+        return LLMResponse(content="事件溯源把状态变化记录为不可变事件序列。")
+
+
+class FailingCapabilityLLM:
+    def __init__(self):
+        self.calls = 0
+        self.catalogs: list[set[str]] = []
+
+    async def complete(self, messages, tools):
+        self.calls += 1
+        names = {tool.name for tool in tools}
+        self.catalogs.append(names)
+        if "demo_search" in names:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=f"failed_{self.calls}",
+                        name="demo_search",
+                        arguments={"query": f"attempt {self.calls}"},
+                    )
+                ]
+            )
+        return LLMResponse(content="The requested source is currently unavailable.")
+
+
+class ModeAwareLLM:
+    def __init__(self):
+        self.calls = 0
+        self.first_system_prompt = ""
+        self.first_tool_names: set[str] = set()
+
+    async def complete(self, messages, tools):
+        self.calls += 1
+        if self.calls == 1:
+            self.first_system_prompt = messages[0].content
+            self.first_tool_names = {tool.name for tool in tools}
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="mode_search",
+                        name="demo_search",
+                        arguments={"query": "mode evidence"},
+                    )
+                ]
+            )
+        return LLMResponse(
+            content="The evaluation improved accuracy by 18%. [[cite:ev_demo]]"
+        )
+
+
+async def demo_search(_: BaseModel) -> ToolExecutionResult:
+    evidence = Evidence(
+        id="ev_demo",
+        source_type="test",
+        source_object_id="record-1",
+        title="Test Evidence",
+        uri="https://example.test/evidence",
+        locator=SourceLocator(section="Results", label="Results"),
+        excerpt="The evaluation improved accuracy by 18%.",
+        summary="The test reports an 18% accuracy improvement.",
+        content_hash="demo-hash",
+    )
+    return ToolExecutionResult(
+        content="EVIDENCE_ID: ev_demo\nThe evaluation improved accuracy by 18%.",
+        evidence=[evidence],
+    )
+
+
+def test_agent_loop_persists_evidence_events_and_answer(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "harness.db")
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            name="demo_search",
+            description="Search demo evidence",
+            input_model=SearchInput,
+            handler=demo_search,
+        )
+    )
+    harness = AgentHarness(
+        llm=FakeLLM(),
+        tools=tools,
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+    )
+
+    result = asyncio.run(harness.run("What changed?", thread_id="thread-1"))
+
+    assert result.validation.valid
+    assert result.answer.endswith("{{cite:cit_001}}")
+    assert result.usage == {"input_tokens": 30, "output_tokens": 13}
+    assert store.get_evidence(["ev_demo"])["ev_demo"].title == "Test Evidence"
+    event_types = [event["type"] for event in store.list_events("thread-1")]
+    assert event_types == [
+        "run_started",
+        "user_message",
+        "routing_decision",
+        "turn_started",
+        "llm_message",
+        "tool_call",
+        "tool_result",
+        "turn_started",
+        "llm_message",
+        "citation_validation",
+        "answer_completed",
+        "run_completed",
+    ]
+    tool_result = next(event for event in store.list_events("thread-1") if event["type"] == "tool_result")
+    assert tool_result["payload"]["turn"] == 1
+    assert "EVIDENCE_ID: ev_demo" in tool_result["payload"]["content"]
+    assert tool_result["payload"]["metadata"]["duration_ms"] >= 0
+    store.close()
+
+
+def test_direct_route_withholds_tools_even_from_a_tool_hungry_model(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "direct-route.db")
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            name="demo_search",
+            description="Search demo evidence",
+            input_model=SearchInput,
+            handler=demo_search,
+            kind="retrieval",
+        )
+    )
+    llm = ToolHungryLLM()
+    harness = AgentHarness(
+        llm=llm,
+        tools=tools,
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+    )
+
+    result = asyncio.run(harness.run("用一句话解释事件溯源是什么", thread_id="direct"))
+
+    assert llm.tools_seen == []
+    assert result.turns == 1
+    assert result.answer == "事件溯源把状态变化记录为不可变事件序列。"
+    assert result.validation.valid
+    assert not result.validation.warnings
+    events = store.list_events("direct")
+    route = next(event for event in events if event["type"] == "routing_decision")
+    assert route["payload"]["route"] == "direct"
+    assert not any(event["type"] == "tool_call" for event in events)
+    store.close()
+
+
+def test_research_and_thinking_modes_change_run_policy(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "run-modes.db")
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            name="demo_search",
+            description="Search demo evidence",
+            input_model=SearchInput,
+            handler=demo_search,
+            kind="retrieval",
+        )
+    )
+    llm = ModeAwareLLM()
+    harness = AgentHarness(
+        llm=llm,
+        tools=tools,
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+    )
+
+    result = asyncio.run(
+        harness.run(
+            "Say hello.",
+            thread_id="modes",
+            run_mode="research",
+            thinking_mode=True,
+        )
+    )
+
+    assert result.validation.valid
+    assert llm.first_tool_names == {"demo_search"}
+    assert "Deep research mode is enabled" in llm.first_system_prompt
+    assert "Deep thinking mode is enabled" in llm.first_system_prompt
+    started = store.list_events("modes")[0]
+    assert started["payload"] == {
+        "user_id": "anonymous",
+        "response_mode": "research",
+        "retrieval_mode": "always",
+        "run_mode": "research",
+        "thinking_mode": True,
+    }
+    store.close()
+
+
+def test_repeatedly_failing_tool_is_removed_from_later_turns(tmp_path: Path) -> None:
+    async def failed_search(_: BaseModel) -> ToolExecutionResult:
+        return ToolExecutionResult(
+            content="upstream rejected the request",
+            is_error=True,
+            metadata={"reason": "exception"},
+        )
+
+    store = SQLiteStore(tmp_path / "circuit-breaker.db")
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            name="demo_search",
+            description="Search demo evidence",
+            input_model=SearchInput,
+            handler=failed_search,
+            kind="retrieval",
+        )
+    )
+    llm = FailingCapabilityLLM()
+    harness = AgentHarness(
+        llm=llm,
+        tools=tools,
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+        max_turns=6,
+    )
+
+    result = asyncio.run(
+        harness.run(
+            "Search sources for this claim.",
+            thread_id="circuit",
+            require_sources=False,
+        )
+    )
+
+    assert result.turns == 3
+    assert llm.catalogs == [{"demo_search"}, {"demo_search"}, set()]
+    events = store.list_events("circuit")
+    assert len([event for event in events if event["type"] == "tool_call"]) == 2
+    disabled = [event for event in events if event["type"] == "tool_disabled"]
+    assert len(disabled) == 1
+    assert disabled[0]["payload"]["failure_count"] == 2
+    assert events[-1]["type"] == "run_completed"
+    store.close()
+
+
+def test_turn_budget_reserves_a_final_answer_instead_of_failing(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "turn-budget.db")
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            name="demo_search",
+            description="Search demo evidence",
+            input_model=SearchInput,
+            handler=demo_search,
+        )
+    )
+    llm = TurnBudgetLLM()
+    harness = AgentHarness(
+        llm=llm,
+        tools=tools,
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+        max_turns=3,
+    )
+
+    result = asyncio.run(harness.run("Research until the budget ends.", thread_id="budget"))
+
+    assert result.turns == 3
+    assert not llm.final_turn_had_tools
+    assert result.validation.valid
+    assert result.citations[0].evidence_ids == ["ev_demo"]
+    assert "{{cite:cit_001}}" in result.answer
+    assert any("Execution budget reached" in item for item in result.validation.warnings)
+    event_types = [event["type"] for event in store.list_events("budget")]
+    assert "run_failed" not in event_types
+    assert event_types[-1] == "run_completed"
+    store.close()
+
+
+def test_tool_budget_forces_graceful_finalization(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "tool-budget.db")
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            name="demo_search",
+            description="Search demo evidence",
+            input_model=SearchInput,
+            handler=demo_search,
+        )
+    )
+    harness = AgentHarness(
+        llm=ToolBudgetLLM(),
+        tools=tools,
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+        max_turns=3,
+        max_tool_calls=0,
+    )
+
+    result = asyncio.run(harness.run("Find sources.", thread_id="tool-budget"))
+
+    assert result.turns == 2
+    assert not result.validation.valid
+    assert "没有取得足够的可引用证据" in result.answer
+    events = store.list_events("tool-budget")
+    assert "run_failed" not in [event["type"] for event in events]
+    rejected = [
+        event
+        for event in events
+        if event["type"] == "tool_result"
+        and event["payload"].get("metadata", {}).get("reason") == "tool_budget_reached"
+    ]
+    assert len(rejected) == 1
+    store.close()

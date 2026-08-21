@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, Field, model_validator
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class ToolCall(BaseModel):
+    id: str
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class ChatMessage(BaseModel):
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str = ""
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    tool_call_id: str | None = None
+    name: str | None = None
+
+
+class LLMResponse(BaseModel):
+    content: str = ""
+    reasoning: str = ""
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    stop_reason: str | None = None
+    usage: dict[str, int] = Field(default_factory=dict)
+    raw_request_id: str | None = None
+
+
+class LLMStreamChunk(BaseModel):
+    type: Literal["text_delta", "reasoning_delta", "final"]
+    text: str = ""
+    response: LLMResponse | None = None
+
+
+class SourceLocator(BaseModel):
+    page: int | None = None
+    section: str | None = None
+    paragraph: int | None = None
+    row_ids: list[str] = Field(default_factory=list)
+    timestamp: str | None = None
+    label: str | None = None
+
+
+class Evidence(BaseModel):
+    id: str
+    source_type: str
+    source_object_id: str
+    title: str
+    uri: str | None = None
+    locator: SourceLocator = Field(default_factory=SourceLocator)
+    excerpt: str
+    summary: str
+    content_hash: str
+    acl_ref: str = "public"
+    published_at: str | None = None
+    retrieved_at: datetime = Field(default_factory=utc_now)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolExecutionResult(BaseModel):
+    content: str
+    evidence: list[Evidence] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    is_error: bool = False
+
+
+class Citation(BaseModel):
+    id: str
+    display_index: int
+    claim: str
+    evidence_ids: list[str]
+    support_summary: str
+    verification_status: Literal["verified", "partial", "conflict", "unsupported"]
+    source_title: str
+    source_type: str
+    locator_label: str | None = None
+    open_url: str | None = None
+
+
+class CitationDetail(Citation):
+    evidence: list[Evidence]
+
+
+class CitationValidation(BaseModel):
+    valid: bool
+    cited_evidence_ids: list[str] = Field(default_factory=list)
+    invalid_evidence_ids: list[str] = Field(default_factory=list)
+    uncited_factual_claims: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+EventType = Literal[
+    "run_queued",
+    "run_started",
+    "user_message",
+    "routing_decision",
+    "turn_started",
+    "assistant_delta",
+    "reasoning_delta",
+    "llm_message",
+    "tool_call",
+    "tool_result",
+    "tool_disabled",
+    "skill_loaded",
+    "citation_validation",
+    "answer_completed",
+    "run_completed",
+    "run_cancelled",
+    "run_failed",
+]
+
+
+class HarnessEvent(BaseModel):
+    id: str = Field(default_factory=lambda: f"evt_{uuid4().hex}")
+    seq: int | None = None
+    thread_id: str
+    session_id: str | None = None
+    run_id: str
+    type: EventType
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=20_000)
+    user_id: str = Field(default="anonymous", min_length=1, max_length=200)
+    session_id: str | None = Field(default=None, min_length=1, max_length=200)
+    thread_id: str | None = None
+    require_sources: bool = True
+    retrieval_mode: Literal["auto", "always", "never"] = "auto"
+    response_mode: Literal["concise", "research"] = "research"
+    run_mode: Literal["standard", "research"] = "standard"
+    thinking_mode: bool = False
+
+    @model_validator(mode="after")
+    def normalize_session_id(self) -> "ChatRequest":
+        if self.session_id and self.thread_id and self.session_id != self.thread_id:
+            raise ValueError("session_id and thread_id must refer to the same session")
+        if self.session_id is None:
+            self.session_id = self.thread_id
+        return self
+
+
+class ChatResponse(BaseModel):
+    answer_id: str
+    thread_id: str
+    session_id: str
+    user_id: str
+    run_id: str
+    answer: str
+    citations: list[Citation]
+    validation: CitationValidation
+    usage: dict[str, int] = Field(default_factory=dict)
+    turns: int
+
+
+RunStatus = Literal["queued", "running", "completed", "failed", "cancelled", "interrupted"]
+
+
+class RunStartResponse(BaseModel):
+    run_id: str
+    session_id: str
+    user_id: str
+    status: RunStatus = "queued"
+
+
+class RunInfo(BaseModel):
+    run_id: str
+    session_id: str
+    user_id: str
+    status: RunStatus
+    answer_id: str | None = None
+    error: dict[str, Any] | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class SessionSummary(BaseModel):
+    session_id: str
+    user_id: str
+    title: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    last_event_seq: int = 0
+
+
+class SkillInfo(BaseModel):
+    name: str
+    description: str
+    allowed_tools: list[str] = Field(default_factory=list)
+
+
+class ToolInfo(BaseModel):
+    name: str
+    description: str
+    input_schema: dict[str, Any]

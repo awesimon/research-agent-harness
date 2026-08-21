@@ -1,0 +1,14 @@
+.env
+.venv/
+*.egg-info/
+*.DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+data/*.db
+data/*.db-*
+backups/
+build/
+frontend/node_modules/
+frontend/.vite/

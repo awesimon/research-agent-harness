@@ -1,0 +1,119 @@
+import asyncio
+import json
+
+import httpx
+
+from app.harness.llm import CompatibleLLMClient
+from app.models import ChatMessage, ToolCall, ToolInfo
+
+
+def test_anthropic_tool_result_grouping() -> None:
+    messages = [
+        ChatMessage(role="system", content="system"),
+        ChatMessage(role="user", content="search"),
+        ChatMessage(
+            role="assistant",
+            tool_calls=[ToolCall(id="call_1", name="search", arguments={"q": "rag"})],
+        ),
+        ChatMessage(role="tool", tool_call_id="call_1", name="search", content="result"),
+    ]
+    result = CompatibleLLMClient._anthropic_messages(messages)
+    assert result[1]["content"][0]["type"] == "tool_use"
+    assert result[2]["content"][0]["type"] == "tool_result"
+    assert result[2]["content"][0]["tool_use_id"] == "call_1"
+
+
+def test_openai_tool_call_serialization() -> None:
+    message = ChatMessage(
+        role="assistant",
+        tool_calls=[ToolCall(id="call_1", name="search", arguments={"q": "rag"})],
+    )
+    result = CompatibleLLMClient._openai_message(message)
+    assert result["tool_calls"][0]["function"]["name"] == "search"
+    assert '"q": "rag"' in result["tool_calls"][0]["function"]["arguments"]
+
+
+def test_anthropic_stream_normalizes_reasoning_text_and_tool_calls() -> None:
+    def data(payload):
+        return f"data: {json.dumps(payload)}\n\n"
+
+    body = "".join(
+        [
+            data(
+                {
+                    "type": "message_start",
+                    "message": {"id": "msg-test", "usage": {"input_tokens": 11}},
+                }
+            ),
+            data(
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": "plan"},
+                }
+            ),
+            data(
+                {
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {"type": "text_delta", "text": "answer"},
+                }
+            ),
+            data(
+                {
+                    "type": "content_block_start",
+                    "index": 2,
+                    "content_block": {"type": "tool_use", "id": "call-1", "name": "search"},
+                }
+            ),
+            data(
+                {
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": {"type": "input_json_delta", "partial_json": '{"q":"rag"}'},
+                }
+            ),
+            data(
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "tool_use"},
+                    "usage": {"output_tokens": 9},
+                }
+            ),
+        ]
+    )
+
+    async def scenario():
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, content=body, request=request)
+        )
+        client = httpx.AsyncClient(transport=transport)
+        llm = CompatibleLLMClient(
+            base_url="https://example.test",
+            api_key="test",
+            model="test",
+            api_style="anthropic",
+            client=client,
+        )
+        chunks = [
+            chunk
+            async for chunk in llm.stream(
+                [ChatMessage(role="user", content="question")],
+                [ToolInfo(name="search", description="search", input_schema={})],
+            )
+        ]
+        await client.aclose()
+        return chunks
+
+    chunks = asyncio.run(scenario())
+    assert [chunk.type for chunk in chunks] == [
+        "reasoning_delta",
+        "text_delta",
+        "final",
+    ]
+    final = chunks[-1].response
+    assert final is not None
+    assert final.reasoning == "plan"
+    assert final.content == "answer"
+    assert final.tool_calls[0].arguments == {"q": "rag"}
+    assert final.usage == {"input_tokens": 11, "output_tokens": 9}

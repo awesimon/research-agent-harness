@@ -211,6 +211,10 @@ def test_agent_loop_persists_evidence_events_and_answer(tmp_path: Path) -> None:
     assert tool_result["payload"]["turn"] == 1
     assert "EVIDENCE_ID: ev_demo" in tool_result["payload"]["content"]
     assert tool_result["payload"]["metadata"]["duration_ms"] >= 0
+    answer_completed = next(
+        event for event in store.list_events("thread-1") if event["type"] == "answer_completed"
+    )
+    assert answer_completed["payload"]["turn"] == result.turns
     store.close()
 
 

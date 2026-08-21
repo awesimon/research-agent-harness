@@ -10651,22 +10651,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 						};
 						break;
 					case "reasoning_delta":
-					case "assistant_delta":
-						primary = sessionEvent({
-							type: "assistant/chunk",
-							seq,
-							time,
-							data: {
-								turn: 1,
-								step,
-								chunk: {
-									type: event.type === "reasoning_delta" ? "reasoning-delta" : "text-delta",
-									index: event.type === "reasoning_delta" ? 0 : 1,
-									text: asString(data.delta)
-								}
-							}
-						});
-						break;
+					case "assistant_delta": break;
 					case "llm_message": {
 						const content = [
 							...asString(data.reasoning) === "" ? [] : [{
@@ -10708,8 +10693,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 									inputTokens: asNumber(asRecord(data.usage).input_tokens, 0),
 									outputTokens: asNumber(asRecord(data.usage).output_tokens, 0)
 								}
-							},
-							surfaceOp: "append"
+							}
 						});
 						secondary = sessionEvent({
 							type: "step/end",
@@ -10723,7 +10707,6 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 						break;
 					}
 					case "answer_completed": {
-						if (asNumber(data.citation_count, 0) <= 0) break;
 						const answerId = asString(data.answer_id);
 						primary = sessionEvent({
 							type: "assistant/message",

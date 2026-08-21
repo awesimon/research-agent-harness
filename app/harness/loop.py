@@ -570,6 +570,7 @@ class AgentHarness:
                 "answer_id": answer_id,
                 "answer": compiled.rendered_answer,
                 "citation_count": len(compiled.citations),
+                "turn": turns,
             },
             on_event,
         )

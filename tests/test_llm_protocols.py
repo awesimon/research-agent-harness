@@ -83,9 +83,15 @@ def test_anthropic_stream_normalizes_reasoning_text_and_tool_calls() -> None:
         ]
     )
 
+    requests: list[dict] = []
+
     async def scenario():
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, content=body, request=request)
+
         transport = httpx.MockTransport(
-            lambda request: httpx.Response(200, content=body, request=request)
+            respond
         )
         client = httpx.AsyncClient(transport=transport)
         llm = CompatibleLLMClient(
@@ -100,6 +106,7 @@ def test_anthropic_stream_normalizes_reasoning_text_and_tool_calls() -> None:
             async for chunk in llm.stream(
                 [ChatMessage(role="user", content="question")],
                 [ToolInfo(name="search", description="search", input_schema={})],
+                thinking=True,
             )
         ]
         await client.aclose()
@@ -117,3 +124,4 @@ def test_anthropic_stream_normalizes_reasoning_text_and_tool_calls() -> None:
     assert final.content == "answer"
     assert final.tool_calls[0].arguments == {"q": "rag"}
     assert final.usage == {"input_tokens": 11, "output_tokens": 9}
+    assert requests[0]["thinking"] == {"type": "enabled"}

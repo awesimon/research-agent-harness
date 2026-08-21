@@ -130,9 +130,11 @@ class ModeAwareLLM:
         self.calls = 0
         self.first_system_prompt = ""
         self.first_tool_names: set[str] = set()
+        self.thinking_flags: list[bool] = []
 
-    async def complete(self, messages, tools):
+    async def complete(self, messages, tools, *, thinking=False):
         self.calls += 1
+        self.thinking_flags.append(thinking)
         if self.calls == 1:
             self.first_system_prompt = messages[0].content
             self.first_tool_names = {tool.name for tool in tools}
@@ -285,6 +287,7 @@ def test_research_and_thinking_modes_change_run_policy(tmp_path: Path) -> None:
     assert llm.first_tool_names == {"demo_search"}
     assert "Deep research mode is enabled" in llm.first_system_prompt
     assert "Deep thinking mode is enabled" in llm.first_system_prompt
+    assert llm.thinking_flags == [True, True]
     started = store.list_events("modes")[0]
     assert started["payload"] == {
         "user_id": "anonymous",

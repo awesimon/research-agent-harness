@@ -205,6 +205,7 @@ class AgentHarness:
                     turn=turn,
                     messages=messages,
                     tools=available_tools,
+                    thinking_mode=thinking_mode,
                     on_event=on_event,
                 )
                 usage["input_tokens"] += response.usage.get("input_tokens", 0)
@@ -405,12 +406,13 @@ class AgentHarness:
         turn: int,
         messages: list[ChatMessage],
         tools: list[Any],
+        thinking_mode: bool,
         on_event: EventCallback | None,
     ) -> tuple[LLMResponse, str]:
         message_id = f"msg_{uuid4().hex}"
         stream = getattr(self.llm, "stream", None)
         if not callable(stream):
-            response = await self.llm.complete(messages, tools)
+            response = await self._complete_llm(messages, tools, thinking_mode)
             return response, message_id
 
         final_response: LLMResponse | None = None
@@ -439,7 +441,12 @@ class AgentHarness:
             last_flush_at = time.monotonic()
 
         try:
-            async for chunk in stream(messages, tools):
+            stream_result = (
+                stream(messages, tools, thinking=thinking_mode)
+                if self._accepts_thinking(stream)
+                else stream(messages, tools)
+            )
+            async for chunk in stream_result:
                 if chunk.type == "final":
                     await flush_delta()
                     final_response = chunk.response
@@ -456,13 +463,36 @@ class AgentHarness:
         except Exception:
             if emitted_delta:
                 raise
-            return await self.llm.complete(messages, tools), message_id
+            return await self._complete_llm(messages, tools, thinking_mode), message_id
 
         if final_response is None:
             if emitted_delta:
                 raise RuntimeError("LLM stream ended without a final response")
-            return await self.llm.complete(messages, tools), message_id
+            return await self._complete_llm(messages, tools, thinking_mode), message_id
         return final_response, message_id
+
+    async def _complete_llm(
+        self,
+        messages: list[ChatMessage],
+        tools: list[Any],
+        thinking_mode: bool,
+    ) -> LLMResponse:
+        complete = self.llm.complete
+        if self._accepts_thinking(complete):
+            return await complete(messages, tools, thinking=thinking_mode)
+        return await complete(messages, tools)
+
+    @staticmethod
+    def _accepts_thinking(method: Any) -> bool:
+        try:
+            parameters = inspect.signature(method).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            parameter.name == "thinking"
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
 
     async def _complete_answer(
         self,

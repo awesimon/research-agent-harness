@@ -80,7 +80,6 @@ class AgentHarness:
         usage = {"input_tokens": 0, "output_tokens": 0}
         tool_call_count = 0
         retrieval_rounds = 0
-        repair_count = 0
         seen_tool_calls: set[str] = set()
         force_finalize = False
         tools_disabled = False
@@ -348,50 +347,6 @@ class AgentHarness:
                     answer_text = self._fallback_answer(evidence)
                     fallback_warnings.append(
                         "The model returned no final text; an evidence-based fallback was generated."
-                    )
-
-                compiled = self.citation_compiler.compile(answer_text, evidence)
-                retrieval_required = decision.retrieval_required
-                citation_coverage_required = require_sources and bool(evidence)
-                needs_repair = (
-                    (retrieval_required and not evidence)
-                    or (bool(evidence) and not compiled.citations)
-                    or bool(compiled.validation.invalid_evidence_ids)
-                    or (
-                        citation_coverage_required
-                        and bool(compiled.validation.uncited_factual_claims)
-                    )
-                    or any(
-                        citation.verification_status == "unsupported"
-                        for citation in compiled.citations
-                    )
-                )
-                if needs_repair and repair_count < 2 and not finalizing:
-                    repair_count += 1
-                    messages.append(
-                        ChatMessage(
-                            role="user",
-                            content=self._repair_instruction(
-                                require_sources=require_sources,
-                                retrieval_required=retrieval_required,
-                                has_evidence=bool(evidence),
-                                invalid_ids=compiled.validation.invalid_evidence_ids,
-                                unsupported_claims=[
-                                    citation.claim
-                                    for citation in compiled.citations
-                                    if citation.verification_status == "unsupported"
-                                ],
-                                uncited_claims=compiled.validation.uncited_factual_claims,
-                            ),
-                        )
-                    )
-                    continue
-
-                if needs_repair:
-                    answer_text = self._fallback_answer(evidence)
-                    fallback_warnings.append(
-                        "A citation-complete model answer was unavailable; "
-                        "an evidence-based fallback was generated."
                     )
                 if finalizing:
                     fallback_warnings.append(
@@ -722,8 +677,8 @@ class AgentHarness:
             )
 
         lines = [
-            "本轮已完成检索，但综合答案未能通过全部引用校验。",
-            "以下仅列出服务端已核验的来源记录，不补充未经证据支持的结论：",
+            "本轮已完成检索，但模型未生成可用的最终答复。",
+            "以下列出本轮取得的来源记录：",
         ]
         ordered = sorted(
             evidence.values(),
@@ -735,45 +690,6 @@ class AgentHarness:
             lines.append(f"- [{source}] {item.title}{date} [[cite:{item.id}]]")
         lines.append("这些是阶段性结果；可缩小问题范围或指定数据源后继续。")
         return "\n".join(lines)
-
-    @staticmethod
-    def _repair_instruction(
-        *,
-        require_sources: bool,
-        retrieval_required: bool,
-        has_evidence: bool,
-        invalid_ids: list[str],
-        unsupported_claims: list[str],
-        uncited_claims: list[str],
-    ) -> str:
-        if retrieval_required and not has_evidence:
-            return (
-                "This turn requires retrieval, but no evidence was retrieved. "
-                "Use an appropriate search tool now. Then answer from its evidence."
-            )
-        if invalid_ids:
-            return (
-                "Citation validation failed because these evidence IDs do not exist: "
-                f"{', '.join(invalid_ids)}. Rewrite the answer using only exact IDs from tool results."
-            )
-        if unsupported_claims:
-            return (
-                "Citation support validation failed for these claims: "
-                f"{' | '.join(unsupported_claims[:10])}. Return a complete replacement final "
-                "answer, not a patch, commentary, or explanation. Rewrite the listed claims to "
-                "match the cited evidence exactly, or remove them if evidence is insufficient."
-            )
-        if uncited_claims:
-            return (
-                "Citation coverage validation found factual claims without a nearby citation: "
-                f"{' | '.join(uncited_claims[:10])}. Return a complete replacement final answer, "
-                "not a patch, commentary, or explanation. Ensure every listed claim has an exact "
-                "evidence ID immediately after it, or remove unsupported details."
-            )
-        return (
-            "Evidence was retrieved but the final answer did not cite it. Rewrite the answer and "
-            "place [[cite:ev_id]] immediately after every supported factual claim."
-        )
 
     async def _emit(
         self,

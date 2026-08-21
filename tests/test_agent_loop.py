@@ -367,13 +367,63 @@ def test_turn_budget_reserves_a_final_answer_instead_of_failing(tmp_path: Path) 
 
     assert result.turns == 3
     assert not llm.final_turn_had_tools
-    assert result.validation.valid
-    assert result.citations[0].evidence_ids == ["ev_demo"]
-    assert "{{cite:cit_001}}" in result.answer
+    assert not result.validation.valid
+    assert result.citations == []
+    assert result.answer == "I did not finish the sourced answer."
     assert any("Execution budget reached" in item for item in result.validation.warnings)
     event_types = [event["type"] for event in store.list_events("budget")]
     assert "run_failed" not in event_types
     assert event_types[-1] == "run_completed"
+    store.close()
+
+
+def test_invalid_final_answer_is_returned_without_a_review_pass(tmp_path: Path) -> None:
+    class UncitedAnswerLLM:
+        def __init__(self):
+            self.calls = 0
+
+        async def complete(self, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="single_search",
+                            name="demo_search",
+                            arguments={"query": "agentic rag"},
+                        )
+                    ]
+                )
+            return LLMResponse(content="The evaluation improved accuracy by 18%.")
+
+    store = SQLiteStore(tmp_path / "no-review.db")
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            name="demo_search",
+            description="Search demo evidence",
+            input_model=SearchInput,
+            handler=demo_search,
+        )
+    )
+    llm = UncitedAnswerLLM()
+    harness = AgentHarness(
+        llm=llm,
+        tools=tools,
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+    )
+
+    result = asyncio.run(harness.run("What changed?", thread_id="no-review"))
+
+    assert llm.calls == 2
+    assert result.turns == 2
+    assert result.answer == "The evaluation improved accuracy by 18%."
+    assert not result.validation.valid
+    assert result.citations == []
+    assert [
+        event["type"] for event in store.list_events("no-review")
+    ].count("llm_message") == 2
     store.close()
 
 

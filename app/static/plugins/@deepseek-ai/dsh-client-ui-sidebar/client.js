@@ -278,7 +278,8 @@ window.__ModuleLoader__.load({
 			}), "ui-sidebar: dictionaries");
 			const injectProps = () => ({
 				startSession: (workspaceId) => {
-					ctx.workspaces.startSession(workspaceId);
+					if (workspaceId === void 0) ctx.sessions.clear();
+					else ctx.workspaces.startSession(workspaceId);
 				},
 				toggleSidebar: () => {
 					ctx.layout.toggleSidebar();

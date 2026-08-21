@@ -10198,7 +10198,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 		var PythonHarnessApiClient = class extends AbstractApiClient {
 			running = /* @__PURE__ */ new Map();
 			activeRuns = /* @__PURE__ */ new Map();
-			blankSessions = /* @__PURE__ */ new Set();
+			blankSessions = /* @__PURE__ */ new Map();
 			model = "agentic-rag";
 			doFetch(input, init) {
 				return globalThis.fetch(input, init);
@@ -10240,6 +10240,20 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			async sessionsList() {
 				return this.json(`/api/sessions?user_id=${encodeURIComponent(this.userId())}&limit=200`);
 			}
+			async workspacesList() {
+				return this.json(`/api/workspaces?user_id=${encodeURIComponent(this.userId())}`);
+			}
+			projectWorkspace(workspace) {
+				const blankIds = [...this.blankSessions].filter(([, workspaceId]) => workspaceId === workspace.workspace_id).map(([sessionId]) => sessionId);
+				return {
+					workspaceId: workspace.workspace_id,
+					path: workspace.path,
+					title: workspace.title,
+					sessionIds: [...workspace.session_ids.map((id) => id), ...blankIds],
+					createdAt: workspace.created_at,
+					updatedAt: workspace.updated_at
+				};
+			}
 			async eventsList(sessionId, after = 0) {
 				return this.json(`/api/sessions/${encodeURIComponent(sessionId)}/events?user_id=${encodeURIComponent(this.userId())}&after=${String(after)}&limit=1000`);
 			}
@@ -10261,11 +10275,14 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							});
 						}
 						case "session.list": {
-							const items = (await this.sessionsList()).map((summary) => ({
+							const [sessions, workspaces] = await Promise.all([this.sessionsList(), this.workspacesList()]);
+							const paths = new Map(workspaces.map((workspace) => [workspace.workspace_id, workspace.path]));
+							const items = sessions.map((summary) => ({
 								sessionId: summary.session_id,
 								updatedAt: Date.parse(summary.updated_at),
 								running: this.running.get(summary.session_id) === true,
 								blank: false,
+								...summary.workspace_id === null ? {} : { cwd: paths.get(summary.workspace_id) },
 								projections: {
 									asOfSeq: dshLastSeq(summary.last_event_seq),
 									values: { title: summary.title }
@@ -10286,7 +10303,8 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 						}
 						case "session.create": {
 							const sessionId = asString(args.sessionId) || crypto.randomUUID();
-							this.blankSessions.add(sessionId);
+							const workspaceId = asString(args.workspaceId);
+							this.blankSessions.set(sessionId, workspaceId === "" ? null : workspaceId);
 							return this.ok({ sessionId });
 						}
 						case "session.history": {
@@ -10340,6 +10358,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 									message,
 									user_id: this.userId(),
 									session_id: sessionId,
+									...this.blankSessions.get(sessionId) == null ? {} : { workspace_id: this.blankSessions.get(sessionId) },
 									require_sources: true,
 									retrieval_mode: preferences.runMode === "research" ? "always" : "auto",
 									response_mode: preferences.runMode === "research" ? "research" : "concise",
@@ -10358,20 +10377,68 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							if (runId !== void 0) await this.json(`/api/runs/${encodeURIComponent(runId)}?user_id=${encodeURIComponent(this.userId())}`, { method: "DELETE" });
 							return this.ok({ accepted: true });
 						}
-						case "workspace.list": {
-							const sessions = await this.sessionsList();
-							const now = (/* @__PURE__ */ new Date()).toISOString();
-							return this.ok({
-								items: [{
-									workspaceId: "agentic-rag",
-									path: "/",
-									title: "Agentic RAG",
-									sessionIds: [...sessions.map((session) => session.session_id), ...[...this.blankSessions].map((sessionId) => sessionId)],
-									createdAt: sessions.at(-1)?.created_at ?? now,
-									updatedAt: sessions.at(0)?.updated_at ?? now
-								}],
-								archivedSessionIds: []
+						case "workspace.list": return this.ok({
+							items: (await this.workspacesList()).map((workspace) => this.projectWorkspace(workspace)),
+							archivedSessionIds: []
+						});
+						case "workspace.create": {
+							const result = await this.json(`/api/workspaces?user_id=${encodeURIComponent(this.userId())}`, {
+								method: "POST",
+								headers: { "content-type": "application/json" },
+								body: JSON.stringify({ path: asString(args.path) })
 							});
+							return this.ok({
+								workspace: this.projectWorkspace(result.workspace),
+								created: result.created
+							});
+						}
+						case "workspace.rename": {
+							const workspaceId = asString(args.workspaceId);
+							const workspace = await this.json(`/api/workspaces/${encodeURIComponent(workspaceId)}?user_id=${encodeURIComponent(this.userId())}`, {
+								method: "PATCH",
+								headers: { "content-type": "application/json" },
+								body: JSON.stringify({ title: asString(args.title) })
+							});
+							return this.ok({ workspace: this.projectWorkspace(workspace) });
+						}
+						case "workspace.delete": {
+							const workspaceId = asString(args.workspaceId);
+							await this.json(`/api/workspaces/${encodeURIComponent(workspaceId)}?user_id=${encodeURIComponent(this.userId())}`, { method: "DELETE" });
+							for (const [sessionId, attachedWorkspaceId] of this.blankSessions) if (attachedWorkspaceId === workspaceId) this.blankSessions.set(sessionId, null);
+							return this.ok({ deleted: true });
+						}
+						case "workspace.insertBefore": {
+							const workspaceId = asString(args.workspaceId);
+							const beforeWorkspaceId = asString(args.beforeWorkspaceId);
+							const reordered = (await this.workspacesList()).map((workspace) => workspace.workspace_id).filter((id) => id !== workspaceId);
+							const before = beforeWorkspaceId === "" ? reordered.length : reordered.indexOf(beforeWorkspaceId);
+							reordered.splice(before < 0 ? reordered.length : before, 0, workspaceId);
+							const result = await this.json(`/api/workspaces/order?user_id=${encodeURIComponent(this.userId())}`, {
+								method: "PUT",
+								headers: { "content-type": "application/json" },
+								body: JSON.stringify({ workspace_ids: reordered })
+							});
+							return this.ok({ workspaceIds: result.workspace_ids });
+						}
+						case "workspace.insertSessionBefore": {
+							const workspaceId = asString(args.workspaceId);
+							const sessionId = asString(args.sessionId);
+							const beforeSessionId = asString(args.beforeSessionId);
+							const source = (await this.workspacesList()).find((workspace) => workspace.workspace_id === workspaceId);
+							if (source === void 0) throw new Error(`Unknown workspace ${workspaceId}`);
+							const reordered = source.session_ids.filter((id) => id !== sessionId);
+							const before = beforeSessionId === "" ? reordered.length : reordered.indexOf(beforeSessionId);
+							reordered.splice(before < 0 ? reordered.length : before, 0, sessionId);
+							const workspace = await this.json(`/api/workspaces/${encodeURIComponent(workspaceId)}/sessions/order?user_id=${encodeURIComponent(this.userId())}`, {
+								method: "PUT",
+								headers: { "content-type": "application/json" },
+								body: JSON.stringify({ session_ids: reordered })
+							});
+							return this.ok({ workspace: this.projectWorkspace(workspace) });
+						}
+						case "host.pickDirectory": {
+							const result = await this.json("/api/workspaces/pick-directory", { method: "POST" });
+							return this.ok({ path: result.path });
 						}
 						case "settings.describe": return this.ok({
 							writable: false,
@@ -10432,30 +10499,42 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			async *openHost(_payload, signal, onOpen) {
 				const known = /* @__PURE__ */ new Map();
 				let workspaceSignature = "";
+				let knownWorkspaceIds = /* @__PURE__ */ new Set();
 				onOpen?.();
 				while (!signal.aborted) {
 					try {
-						const sessions = await this.sessionsList();
+						const [sessions, workspaceRows] = await Promise.all([this.sessionsList(), this.workspacesList()]);
 						const present = new Set(sessions.map((session) => session.session_id));
-						const workspaceSessionIds = [...sessions.map((session) => session.session_id), ...[...this.blankSessions].map((sessionId) => sessionId)];
-						const nextWorkspaceSignature = JSON.stringify(workspaceSessionIds);
+						const workspaces = workspaceRows.map((workspace) => this.projectWorkspace(workspace));
+						const nextWorkspaceSignature = JSON.stringify(workspaces);
 						if (nextWorkspaceSignature !== workspaceSignature) {
 							workspaceSignature = nextWorkspaceSignature;
-							const now = (/* @__PURE__ */ new Date()).toISOString();
-							yield {
+							const nextIds = new Set(workspaceRows.map((workspace) => workspace.workspace_id));
+							for (const workspaceId of knownWorkspaceIds) {
+								if (nextIds.has(workspaceId)) continue;
+								yield {
+									rpcId: this.mintRpcId(),
+									payload: {
+										type: "host/workspace-removed",
+										workspaceId
+									}
+								};
+							}
+							for (const workspace of workspaces) yield {
 								rpcId: this.mintRpcId(),
 								payload: {
 									type: "host/workspace-changed",
-									workspace: {
-										workspaceId: "agentic-rag",
-										path: "/",
-										title: "Agentic RAG",
-										sessionIds: workspaceSessionIds,
-										createdAt: sessions.at(-1)?.created_at ?? now,
-										updatedAt: sessions.at(0)?.updated_at ?? now
-									}
+									workspace
 								}
 							};
+							yield {
+								rpcId: this.mintRpcId(),
+								payload: {
+									type: "host/workspace-order-changed",
+									workspaceIds: workspaces.map((workspace) => workspace.workspaceId)
+								}
+							};
+							knownWorkspaceIds = nextIds;
 						}
 						for (const summary of sessions) {
 							const running = this.running.get(summary.session_id) === true;

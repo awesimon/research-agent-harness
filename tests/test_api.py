@@ -96,3 +96,59 @@ def test_durable_run_session_history_and_user_ownership(tmp_path: Path) -> None:
             params={"user_id": "user-b"},
         )
         assert forbidden.status_code == 403
+
+
+def test_workspace_projects_and_recent_sessions(tmp_path: Path) -> None:
+    workspace_path = tmp_path / "research-project"
+    workspace_path.mkdir()
+    app = create_app(settings=settings(tmp_path), llm=SimpleLLM())
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/workspaces",
+            params={"user_id": "user-a"},
+            json={"path": str(workspace_path)},
+        )
+        assert created.status_code == 200
+        workspace = created.json()["workspace"]
+        assert workspace["title"] == "research-project"
+        assert created.json()["created"] is True
+
+        project_run = client.post(
+            "/api/runs",
+            json={
+                "message": "project question",
+                "user_id": "user-a",
+                "workspace_id": workspace["workspace_id"],
+                "require_sources": False,
+            },
+        ).json()
+        recent_run = client.post(
+            "/api/runs",
+            json={
+                "message": "recent question",
+                "user_id": "user-a",
+                "require_sources": False,
+            },
+        ).json()
+
+        sessions = client.get("/api/sessions", params={"user_id": "user-a"}).json()
+        by_id = {item["session_id"]: item for item in sessions}
+        assert by_id[project_run["session_id"]]["workspace_id"] == workspace["workspace_id"]
+        assert by_id[recent_run["session_id"]]["workspace_id"] is None
+        listed = client.get("/api/workspaces", params={"user_id": "user-a"}).json()
+        assert listed[0]["session_ids"] == [project_run["session_id"]]
+
+        renamed = client.patch(
+            f"/api/workspaces/{workspace['workspace_id']}",
+            params={"user_id": "user-a"},
+            json={"title": "Literature"},
+        )
+        assert renamed.json()["title"] == "Literature"
+
+        deleted = client.delete(
+            f"/api/workspaces/{workspace['workspace_id']}",
+            params={"user_id": "user-a"},
+        )
+        assert deleted.json() == {"deleted": True}
+        sessions = client.get("/api/sessions", params={"user_id": "user-a"}).json()
+        assert all(item["workspace_id"] is None for item in sessions)

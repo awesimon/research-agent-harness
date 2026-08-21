@@ -65,6 +65,7 @@ class RunManager:
             session_id=session_id,
             user_id=request.user_id,
             message=request.message,
+            workspace_id=request.workspace_id,
         )
         queued = HarnessEvent(
             thread_id=session_id,

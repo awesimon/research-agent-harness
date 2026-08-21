@@ -331,7 +331,7 @@ window.__ModuleLoader__.load({
 		}
 		//#endregion
 		//#region \0dsh-css:/Users/simon/Desktop/中日友好/dsh-harness-ui/packages/client/ui-workspace/src/client/rows/Rows.module.css.mjs
-		const css$2 = ".sjog3a_projectRow,.sjog3a_sessionRow{cursor:pointer;user-select:none;color:var(--dsw-alias-label-primary);border-radius:8px;align-items:center;gap:6px;padding:0 8px;display:flex}.sjog3a_projectRow:hover,.sjog3a_sessionRow:hover,.sjog3a_sessionRow.sjog3a_selected{background:var(--dsw-alias-interactive-bg-hover)}.sjog3a_searchResultRow{box-sizing:border-box;cursor:pointer;text-align:left;width:100%;min-height:48px;color:var(--dsw-alias-label-primary);background:0 0;border:none;border-radius:8px;flex-direction:column;align-items:stretch;padding:4px 8px;display:flex}.sjog3a_searchResultRow:hover,.sjog3a_searchResultRow.sjog3a_selected{background:var(--dsw-alias-interactive-bg-hover)}.sjog3a_searchResultHeading{align-items:center;min-width:0;display:flex}.sjog3a_searchResultTitle{text-overflow:ellipsis;white-space:nowrap;min-width:0;margin-left:4px;font-size:14px;line-height:20px;overflow:hidden}.sjog3a_searchResultMeta{align-items:center;gap:6px;min-width:0;margin-left:20px;display:flex}.sjog3a_searchResultWorkspace,.sjog3a_searchResultSnippet{text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:17px;overflow:hidden}.sjog3a_searchResultWorkspace{max-width:40%;color:var(--dsw-alias-label-tertiary);flex:none}.sjog3a_searchResultSnippet{min-width:0;color:var(--dsw-alias-label-secondary);flex:1}.sjog3a_projectRow{box-sizing:border-box;align-items:center;height:34px}.sjog3a_projectRow .sjog3a_rowActions{height:20px}.sjog3a_sessionRow{height:32px;animation:sjog3a_row-in .15s var(--ds-ease-in-out);gap:0}.sjog3a_sessionRow .sjog3a_title{margin:0 6px 0 4px}.sjog3a_flatSessionRowWithoutStatus .sjog3a_title{margin-left:0}@keyframes sjog3a_row-in{0%{opacity:0}}.sjog3a_slot{width:16px;height:20px;color:var(--dsw-alias-label-tertiary);flex:none;justify-content:center;align-items:center;display:inline-flex}.sjog3a_visuallyHidden{clip:rect(0 0 0 0);white-space:nowrap;width:1px;height:1px;position:absolute;overflow:hidden}.sjog3a_folderActive{color:var(--dsw-alias-state-business-primary)}.sjog3a_projectRow .sjog3a_chevron{display:none}.sjog3a_projectRow:hover .sjog3a_chevron{display:inline-flex}.sjog3a_projectRow:hover .sjog3a_folder{display:none}.sjog3a_arrow{transition:transform .15s var(--ds-ease-in-out)}.sjog3a_arrowOpen{transform:rotate(90deg)}.sjog3a_projectText{flex-direction:column;flex:1;gap:2px;min-width:0;display:flex}.sjog3a_title{text-overflow:ellipsis;white-space:nowrap;min-width:0;font-size:14px;line-height:20px;overflow:hidden}.sjog3a_renameInput{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-button-elevated-fill);min-width:0;color:inherit;border-radius:4px;outline:none;padding:0 2px;font-size:14px;line-height:20px}.sjog3a_sessionRow .sjog3a_title{flex:1}.sjog3a_meta{text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:20px;overflow:hidden}.sjog3a_time{color:var(--dsw-alias-label-tertiary);flex:none;font-size:12px;line-height:20px}.sjog3a_dot{flex:none}.sjog3a_rowActions{flex:none;align-items:center;gap:12px;display:none}.sjog3a_projectRow:hover .sjog3a_rowActions,.sjog3a_sessionRow:hover .sjog3a_rowActions,.sjog3a_projectRow.sjog3a_menuOpen .sjog3a_rowActions,.sjog3a_sessionRow.sjog3a_menuOpen .sjog3a_rowActions{display:inline-flex}.sjog3a_sessionRow:hover .sjog3a_time,.sjog3a_sessionRow.sjog3a_menuOpen .sjog3a_time{display:none}.sjog3a_projectRow.sjog3a_menuOpen,.sjog3a_sessionRow.sjog3a_menuOpen{background:var(--dsw-alias-interactive-bg-hover)}.sjog3a_sessionRow.sjog3a_dropBefore,.sjog3a_sessionRow.sjog3a_dropAfter{position:relative}.sjog3a_sessionRow.sjog3a_dropBefore:before,.sjog3a_sessionRow.sjog3a_dropAfter:after{content:\"\";z-index:1;background:linear-gradient(55deg, transparent calc(50% - 1px), var(--dsw-alias-state-business-primary) calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1px)) 0 0 / 5px 7px no-repeat, linear-gradient(125deg, transparent calc(50% - 1px), var(--dsw-alias-state-business-primary) calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1px)) 0 5px / 5px 7px no-repeat, linear-gradient(var(--dsw-alias-state-business-primary) 0 0) 4px 5px / calc(100% - 4px) 2px no-repeat;pointer-events:none;height:12px;position:absolute;left:0;right:4px}.sjog3a_sessionRow.sjog3a_dropBefore:before{top:-7px}.sjog3a_sessionRow.sjog3a_dropAfter:after{bottom:-7px}.sjog3a_hoverContent{flex-direction:column;gap:8px;display:flex}.sjog3a_hoverTitle{color:#fff;overflow-wrap:break-word;font-size:14px;line-height:20px}.sjog3a_hoverPath{color:#cfd3d6;word-break:break-all;font-size:12px;line-height:16px}.sjog3a_hoverTime{color:#cfd3d6;font-size:12px;line-height:16px}.sjog3a_hoverStatus{color:#adb2b8;align-items:center;gap:8px;font-size:12px;line-height:20px;display:flex}.sjog3a_iconButton{cursor:pointer;width:16px;height:16px;color:var(--dsw-alias-label-tertiary);background:0 0;border:none;border-radius:4px;flex:none;justify-content:center;align-items:center;padding:0;display:inline-flex}.sjog3a_iconButton:hover{color:var(--dsw-alias-label-primary)}.sjog3a_chevron{color:var(--dsw-alias-label-caption)}@media (prefers-reduced-motion:reduce){.sjog3a_sessionRow,.sjog3a_arrow{transition:none;animation:none}}";
+		const css$2 = ".sjog3a_projectRow,.sjog3a_sessionRow{cursor:pointer;user-select:none;color:var(--dsw-alias-label-primary);border-radius:8px;align-items:center;gap:6px;padding:0 8px;display:flex}.sjog3a_projectRow:hover,.sjog3a_sessionRow:hover,.sjog3a_sessionRow.sjog3a_selected{background:var(--dsw-alias-interactive-bg-hover)}.sjog3a_searchResultRow{box-sizing:border-box;cursor:pointer;text-align:left;width:100%;min-height:48px;color:var(--dsw-alias-label-primary);background:0 0;border:none;border-radius:8px;flex-direction:column;align-items:stretch;padding:4px 8px;display:flex}.sjog3a_searchResultRow:hover,.sjog3a_searchResultRow.sjog3a_selected{background:var(--dsw-alias-interactive-bg-hover)}.sjog3a_searchResultHeading{align-items:center;min-width:0;display:flex}.sjog3a_searchResultTitle{text-overflow:ellipsis;white-space:nowrap;min-width:0;margin-left:4px;font-size:14px;line-height:20px;overflow:hidden}.sjog3a_searchResultMeta{align-items:center;gap:6px;min-width:0;margin-left:20px;display:flex}.sjog3a_searchResultWorkspace,.sjog3a_searchResultSnippet{text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:17px;overflow:hidden}.sjog3a_searchResultWorkspace{max-width:40%;color:var(--dsw-alias-label-tertiary);flex:none}.sjog3a_searchResultSnippet{min-width:0;color:var(--dsw-alias-label-secondary);flex:1}.sjog3a_projectRow{box-sizing:border-box;align-items:center;height:34px}.sjog3a_projectRow .sjog3a_rowActions{height:20px}.sjog3a_recentRow{height:28px;color:var(--dsw-alias-label-tertiary);margin-top:18px;padding-left:8px}.sjog3a_recentRow .sjog3a_title{font-size:13px}.sjog3a_sessionRow{height:32px;animation:sjog3a_row-in .15s var(--ds-ease-in-out);gap:0}.sjog3a_sessionRow .sjog3a_title{margin:0 6px 0 4px}.sjog3a_flatSessionRowWithoutStatus .sjog3a_title{margin-left:0}@keyframes sjog3a_row-in{0%{opacity:0}}.sjog3a_slot{width:16px;height:20px;color:var(--dsw-alias-label-tertiary);flex:none;justify-content:center;align-items:center;display:inline-flex}.sjog3a_visuallyHidden{clip:rect(0 0 0 0);white-space:nowrap;width:1px;height:1px;position:absolute;overflow:hidden}.sjog3a_folderActive{color:var(--dsw-alias-state-business-primary)}.sjog3a_projectRow .sjog3a_chevron{display:none}.sjog3a_projectRow:hover .sjog3a_chevron{display:inline-flex}.sjog3a_projectRow:hover .sjog3a_folder{display:none}.sjog3a_arrow{transition:transform .15s var(--ds-ease-in-out)}.sjog3a_arrowOpen{transform:rotate(90deg)}.sjog3a_projectText{flex-direction:column;flex:1;gap:2px;min-width:0;display:flex}.sjog3a_title{text-overflow:ellipsis;white-space:nowrap;min-width:0;font-size:14px;line-height:20px;overflow:hidden}.sjog3a_renameInput{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-button-elevated-fill);min-width:0;color:inherit;border-radius:4px;outline:none;padding:0 2px;font-size:14px;line-height:20px}.sjog3a_sessionRow .sjog3a_title{flex:1}.sjog3a_meta{text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:20px;overflow:hidden}.sjog3a_time{color:var(--dsw-alias-label-tertiary);flex:none;font-size:12px;line-height:20px}.sjog3a_dot{flex:none}.sjog3a_rowActions{flex:none;align-items:center;gap:12px;display:none}.sjog3a_projectRow:hover .sjog3a_rowActions,.sjog3a_sessionRow:hover .sjog3a_rowActions,.sjog3a_projectRow.sjog3a_menuOpen .sjog3a_rowActions,.sjog3a_sessionRow.sjog3a_menuOpen .sjog3a_rowActions{display:inline-flex}.sjog3a_sessionRow:hover .sjog3a_time,.sjog3a_sessionRow.sjog3a_menuOpen .sjog3a_time{display:none}.sjog3a_projectRow.sjog3a_menuOpen,.sjog3a_sessionRow.sjog3a_menuOpen{background:var(--dsw-alias-interactive-bg-hover)}.sjog3a_sessionRow.sjog3a_dropBefore,.sjog3a_sessionRow.sjog3a_dropAfter{position:relative}.sjog3a_sessionRow.sjog3a_dropBefore:before,.sjog3a_sessionRow.sjog3a_dropAfter:after{content:\"\";z-index:1;background:linear-gradient(55deg, transparent calc(50% - 1px), var(--dsw-alias-state-business-primary) calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1px)) 0 0 / 5px 7px no-repeat, linear-gradient(125deg, transparent calc(50% - 1px), var(--dsw-alias-state-business-primary) calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1px)) 0 5px / 5px 7px no-repeat, linear-gradient(var(--dsw-alias-state-business-primary) 0 0) 4px 5px / calc(100% - 4px) 2px no-repeat;pointer-events:none;height:12px;position:absolute;left:0;right:4px}.sjog3a_sessionRow.sjog3a_dropBefore:before{top:-7px}.sjog3a_sessionRow.sjog3a_dropAfter:after{bottom:-7px}.sjog3a_hoverContent{flex-direction:column;gap:8px;display:flex}.sjog3a_hoverTitle{color:#fff;overflow-wrap:break-word;font-size:14px;line-height:20px}.sjog3a_hoverPath{color:#cfd3d6;word-break:break-all;font-size:12px;line-height:16px}.sjog3a_hoverTime{color:#cfd3d6;font-size:12px;line-height:16px}.sjog3a_hoverStatus{color:#adb2b8;align-items:center;gap:8px;font-size:12px;line-height:20px;display:flex}.sjog3a_iconButton{cursor:pointer;width:16px;height:16px;color:var(--dsw-alias-label-tertiary);background:0 0;border:none;border-radius:4px;flex:none;justify-content:center;align-items:center;padding:0;display:inline-flex}.sjog3a_iconButton:hover{color:var(--dsw-alias-label-primary)}.sjog3a_chevron{color:var(--dsw-alias-label-caption)}@media (prefers-reduced-motion:reduce){.sjog3a_sessionRow,.sjog3a_arrow{transition:none;animation:none}}";
 		const tagId$2 = "@deepseek-ai/dsh-client-ui-workspace/Rows.module.css";
 		if (typeof document !== "undefined" && document.querySelector("style[data-plugin-css=" + JSON.stringify(tagId$2) + "]") === null) {
 			const tag = document.createElement("style");
@@ -360,6 +360,7 @@ window.__ModuleLoader__.load({
 			"meta": "sjog3a_meta",
 			"projectRow": "sjog3a_projectRow",
 			"projectText": "sjog3a_projectText",
+			"recentRow": "sjog3a_recentRow",
 			"renameInput": "sjog3a_renameInput",
 			"row-in": "sjog3a_row-in",
 			"rowActions": "sjog3a_rowActions",
@@ -467,7 +468,7 @@ window.__ModuleLoader__.load({
 				danger: true
 			}];
 			const ownRow = (0, react_jsx_runtime.jsxs)("div", {
-				className: clsx(Rows_module_css_default.projectRow, menuOpen && Rows_module_css_default.menuOpen),
+				className: clsx(Rows_module_css_default.projectRow, row.workspaceId === void 0 && Rows_module_css_default.recentRow, menuOpen && Rows_module_css_default.menuOpen),
 				role: "treeitem",
 				"aria-expanded": row.expanded,
 				onClick: onToggle,
@@ -479,14 +480,13 @@ window.__ModuleLoader__.load({
 				},
 				onDragEnd: drag?.end,
 				children: [
-					(0, react_jsx_runtime.jsx)("span", {
+					row.workspaceId !== void 0 && (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [(0, react_jsx_runtime.jsx)("span", {
 						className: clsx(Rows_module_css_default.slot, Rows_module_css_default.folder, active && Rows_module_css_default.folderActive),
 						children: row.expanded ? (0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconFolderOpen16, {}) : (0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconFolderClose16, {})
-					}),
-					(0, react_jsx_runtime.jsx)("span", {
+					}), (0, react_jsx_runtime.jsx)("span", {
 						className: clsx(Rows_module_css_default.slot, Rows_module_css_default.chevron),
 						children: (0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconTriangleRightFill14, { className: clsx(Rows_module_css_default.arrow, row.expanded && Rows_module_css_default.arrowOpen) })
-					}),
+					})] }),
 					(0, react_jsx_runtime.jsx)("span", {
 						className: Rows_module_css_default.projectText,
 						children: (0, react_jsx_runtime.jsx)("span", {
@@ -494,7 +494,7 @@ window.__ModuleLoader__.load({
 							children: label
 						})
 					}),
-					(0, react_jsx_runtime.jsxs)("span", {
+					row.workspaceId !== void 0 && (0, react_jsx_runtime.jsxs)("span", {
 						className: Rows_module_css_default.rowActions,
 						children: [actions !== void 0 && (0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Menu, {
 							open: menuOpen,
@@ -2187,9 +2187,9 @@ window.__ModuleLoader__.load({
 		*/
 		/** Simplified Chinese dictionary (the key-set source of truth). */
 		const zh = {
-			"group.ungrouped": "未分组",
+			"group.ungrouped": "最近",
 			"session.new": "新会话",
-			"section.workspaces": "工作区",
+			"section.workspaces": "项目",
 			"section.sessions": "会话",
 			"viewOptions.label": "视图选项",
 			"groupBy.label": "分组方式",
@@ -2222,7 +2222,7 @@ window.__ModuleLoader__.load({
 			"field.workspaceName": "工作区名称",
 			"field.sessionName": "会话名称",
 			"delete.workspace": "删除工作区",
-			"delete.desc": "将把“{name}”从工作区列表中移除。文件夹与会话记录会保留，其会话将显示在“未分组”下。",
+			"delete.desc": "将把“{name}”从项目列表中移除。文件夹与会话记录会保留，其会话将显示在“最近”下。",
 			"delete.pending": "正在删除工作区…",
 			"menu.fork": "分叉会话",
 			"menu.archiveSession": "归档会话",
@@ -2252,9 +2252,9 @@ window.__ModuleLoader__.load({
 		};
 		/** English dictionary, checked complete against the zh key set. */
 		const en = {
-			"group.ungrouped": "Ungrouped",
+			"group.ungrouped": "Recent",
 			"session.new": "New Session",
-			"section.workspaces": "Workspaces",
+			"section.workspaces": "Projects",
 			"section.sessions": "Sessions",
 			"viewOptions.label": "View options",
 			"groupBy.label": "Group by",
@@ -2287,7 +2287,7 @@ window.__ModuleLoader__.load({
 			"field.workspaceName": "Workspace name",
 			"field.sessionName": "Session name",
 			"delete.workspace": "Delete workspace",
-			"delete.desc": "This removes “{name}” from the workspace list. The folder and session logs will be kept. Its sessions will appear under Ungrouped.",
+			"delete.desc": "This removes “{name}” from Projects. The folder and session logs will be kept. Its sessions will appear under Recent.",
 			"delete.pending": "Deleting workspace…",
 			"menu.fork": "Fork session",
 			"menu.archiveSession": "Archive session",

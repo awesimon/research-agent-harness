@@ -14,6 +14,7 @@ from app.models import (
     HarnessEvent,
     RunInfo,
     SessionSummary,
+    WorkspaceSummary,
     utc_now,
 )
 
@@ -46,6 +47,20 @@ class SQLiteStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS workspaces (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(user_id, path)
+                );
+
+                CREATE INDEX IF NOT EXISTS workspaces_user_position
+                    ON workspaces(user_id, position);
 
                 CREATE TABLE IF NOT EXISTS events (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -113,6 +128,14 @@ class SQLiteStore:
                 )
             if "title" not in columns:
                 self._connection.execute("ALTER TABLE threads ADD COLUMN title TEXT")
+            if "workspace_id" not in columns:
+                # Existing conversations intentionally migrate to NULL: they are
+                # shown in the Recent bucket until the user starts a project chat.
+                self._connection.execute("ALTER TABLE threads ADD COLUMN workspace_id TEXT")
+            if "workspace_position" not in columns:
+                self._connection.execute(
+                    "ALTER TABLE threads ADD COLUMN workspace_position INTEGER NOT NULL DEFAULT 0"
+                )
             stale_runs = self._connection.execute(
                 "SELECT id, thread_id FROM runs WHERE status IN ('queued', 'running')"
             ).fetchall()
@@ -174,11 +197,40 @@ class SQLiteStore:
         session_id: str,
         user_id: str,
         message: str,
+        workspace_id: str | None = None,
     ) -> RunInfo:
         self.ensure_thread(session_id, user_id)
         now = utc_now().isoformat()
         title = " ".join(message.split())[:80] or None
         with self._lock, self._connection:
+            if workspace_id is not None:
+                workspace = self._connection.execute(
+                    "SELECT id FROM workspaces WHERE id=? AND user_id=?",
+                    (workspace_id, user_id),
+                ).fetchone()
+                if workspace is None:
+                    raise SessionOwnershipError(
+                        f'Workspace "{workspace_id}" does not exist for this user'
+                    )
+                current = self._connection.execute(
+                    "SELECT workspace_id FROM threads WHERE id=?", (session_id,)
+                ).fetchone()["workspace_id"]
+                if current != workspace_id:
+                    next_position = self._connection.execute(
+                        """
+                        SELECT COALESCE(MAX(workspace_position), -1) + 1 AS value
+                        FROM threads WHERE user_id=? AND workspace_id=?
+                        """,
+                        (user_id, workspace_id),
+                    ).fetchone()["value"]
+                    self._connection.execute(
+                        "UPDATE threads SET workspace_id=?, workspace_position=? WHERE id=?",
+                        (workspace_id, next_position, session_id),
+                    )
+                self._connection.execute(
+                    "UPDATE workspaces SET updated_at=? WHERE id=?",
+                    (now, workspace_id),
+                )
             self._connection.execute(
                 "UPDATE threads SET title=COALESCE(title, ?), updated_at=? WHERE id=?",
                 (title, now, session_id),
@@ -259,6 +311,7 @@ class SQLiteStore:
             session_id=row["id"],
             user_id=row["user_id"],
             title=row["title"],
+            workspace_id=row["workspace_id"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             last_event_seq=row["last_event_seq"],
@@ -280,12 +333,149 @@ class SQLiteStore:
                 session_id=row["id"],
                 user_id=row["user_id"],
                 title=row["title"],
+                workspace_id=row["workspace_id"],
                 created_at=row["created_at"],
                 updated_at=row["updated_at"],
                 last_event_seq=row["last_event_seq"],
             )
             for row in rows
         ]
+
+    def list_workspaces(self, user_id: str) -> list[WorkspaceSummary]:
+        with self._lock:
+            workspaces = self._connection.execute(
+                """
+                SELECT * FROM workspaces WHERE user_id=?
+                ORDER BY position ASC, created_at ASC
+                """,
+                (user_id,),
+            ).fetchall()
+            memberships = self._connection.execute(
+                """
+                SELECT id, workspace_id FROM threads
+                WHERE user_id=? AND workspace_id IS NOT NULL
+                ORDER BY workspace_position ASC, updated_at DESC
+                """,
+                (user_id,),
+            ).fetchall()
+        session_ids: dict[str, list[str]] = {}
+        for row in memberships:
+            session_ids.setdefault(row["workspace_id"], []).append(row["id"])
+        return [
+            WorkspaceSummary(
+                workspace_id=row["id"],
+                user_id=row["user_id"],
+                path=row["path"],
+                title=row["title"],
+                session_ids=session_ids.get(row["id"], []),
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            )
+            for row in workspaces
+        ]
+
+    def create_workspace(self, *, user_id: str, path: str, title: str) -> tuple[WorkspaceSummary, bool]:
+        now = utc_now().isoformat()
+        with self._lock, self._connection:
+            existing = self._connection.execute(
+                "SELECT id FROM workspaces WHERE user_id=? AND path=?",
+                (user_id, path),
+            ).fetchone()
+            created = existing is None
+            if existing is None:
+                workspace_id = f"ws_{uuid4().hex}"
+                next_position = self._connection.execute(
+                    "SELECT COALESCE(MAX(position), -1) + 1 AS value FROM workspaces WHERE user_id=?",
+                    (user_id,),
+                ).fetchone()["value"]
+                self._connection.execute(
+                    """
+                    INSERT INTO workspaces(id, user_id, path, title, position, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (workspace_id, user_id, path, title, next_position, now, now),
+                )
+            else:
+                workspace_id = existing["id"]
+        workspace = next(
+            item for item in self.list_workspaces(user_id) if item.workspace_id == workspace_id
+        )
+        return workspace, created
+
+    def rename_workspace(self, *, workspace_id: str, user_id: str, title: str) -> WorkspaceSummary:
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT id FROM workspaces WHERE id=? AND user_id=?",
+                (workspace_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise SessionOwnershipError(f'Workspace "{workspace_id}" does not exist for this user')
+            conflict = self._connection.execute(
+                "SELECT id FROM workspaces WHERE user_id=? AND title=? AND id<>?",
+                (user_id, title, workspace_id),
+            ).fetchone()
+            if conflict is not None:
+                raise ValueError(f'A workspace named "{title}" already exists')
+            self._connection.execute(
+                "UPDATE workspaces SET title=?, updated_at=? WHERE id=?",
+                (title, utc_now().isoformat(), workspace_id),
+            )
+        return next(item for item in self.list_workspaces(user_id) if item.workspace_id == workspace_id)
+
+    def delete_workspace(self, *, workspace_id: str, user_id: str) -> None:
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT id FROM workspaces WHERE id=? AND user_id=?",
+                (workspace_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise SessionOwnershipError(f'Workspace "{workspace_id}" does not exist for this user')
+            self._connection.execute(
+                "UPDATE threads SET workspace_id=NULL, workspace_position=0 WHERE workspace_id=? AND user_id=?",
+                (workspace_id, user_id),
+            )
+            self._connection.execute("DELETE FROM workspaces WHERE id=?", (workspace_id,))
+
+    def reorder_workspaces(self, *, user_id: str, workspace_ids: list[str]) -> list[str]:
+        with self._lock, self._connection:
+            actual = [
+                row["id"] for row in self._connection.execute(
+                    "SELECT id FROM workspaces WHERE user_id=? ORDER BY position ASC, created_at ASC",
+                    (user_id,),
+                ).fetchall()
+            ]
+            if set(actual) != set(workspace_ids) or len(actual) != len(workspace_ids):
+                raise ValueError("workspace order must contain every workspace exactly once")
+            now = utc_now().isoformat()
+            for position, workspace_id in enumerate(workspace_ids):
+                self._connection.execute(
+                    "UPDATE workspaces SET position=?, updated_at=? WHERE id=?",
+                    (position, now, workspace_id),
+                )
+        return workspace_ids
+
+    def reorder_workspace_sessions(
+        self, *, workspace_id: str, user_id: str, session_ids: list[str]
+    ) -> WorkspaceSummary:
+        with self._lock, self._connection:
+            actual = [
+                row["id"] for row in self._connection.execute(
+                    "SELECT id FROM threads WHERE user_id=? AND workspace_id=?",
+                    (user_id, workspace_id),
+                ).fetchall()
+            ]
+            if set(actual) != set(session_ids) or len(actual) != len(session_ids):
+                raise ValueError("session order must contain every workspace session exactly once")
+            for position, session_id in enumerate(session_ids):
+                self._connection.execute(
+                    "UPDATE threads SET workspace_position=? WHERE id=?",
+                    (position, session_id),
+                )
+            self._connection.execute(
+                "UPDATE workspaces SET updated_at=? WHERE id=? AND user_id=?",
+                (utc_now().isoformat(), workspace_id, user_id),
+            )
+        return next(item for item in self.list_workspaces(user_id) if item.workspace_id == workspace_id)
 
     def append_event(self, event: HarnessEvent) -> int:
         self.ensure_thread(event.thread_id)

@@ -94,15 +94,18 @@ the durable `run_started` event.
 
 The frontend follows the DeepSeek Harness web stack: React 18, TypeScript 6,
 Vite 6, Zustand 4.4.7, Immer 10.1.1, TanStack Virtual, pnpm, and CSS Modules.
-The display layer includes the resizable three-column AppFrame, grouped and
-searchable sessions, semantic conversation nodes, expandable tool rows, a
-shared details inspector, and the filtered/virtualized trajectory timeline.
+The checked-in production bundle under `app/static` includes the resizable
+three-column AppFrame, project/workspace grouping, a separate Recent section
+for unassociated conversations, semantic conversation nodes, expandable tool
+rows, a shared details inspector, and the filtered/virtualized trajectory
+timeline.
 It directly uses
 the MIT-licensed `@deepseek-ai/dsh-client-ui-primitives` package for Markdown,
 code highlighting, disclosure rows, JSON inspection, hover cards, icons, and
-state indicators. The FastAPI/SSE adapter and local workspace sidebar remain
-project-specific; DeepSeek's Cordis runtime, RPC protocol, Session object layer,
-and `ui-workspace` package are intentionally not embedded.
+state indicators. The FastAPI/SSE adapter and workspace persistence remain
+project-specific; the display layer reuses DeepSeek Harness' Cordis runtime,
+RPC contracts, Session object layer, `ui-workspace`, and native
+directory-picker surface.
 
 DeepSeek names and brand assets are not used as product identity. Upstream
 attribution and the MIT notice are in `frontend/THIRD_PARTY_NOTICES.md`.
@@ -117,14 +120,9 @@ cp .env.example .env
 
 Edit `.env` and set `LLM_API_KEY`. Do not commit `.env`.
 
-Install and build the frontend:
-
-```bash
-cd frontend
-pnpm install
-pnpm build
-cd ..
-```
+The Cordis production bundle is checked in, so running the Python service does
+not require a frontend build. `frontend/` is the preserved pre-Cordis UI source
+and is not the bundle served by the current application.
 
 For the Ark Coding Plan endpoint used by this project:
 
@@ -188,6 +186,9 @@ GET  /api/sessions/{session_id}/stream?user_id=...&after={last_seq}
 GET  /api/sessions/{session_id}/events?user_id=...&after={last_seq}
 GET  /api/runs/{run_id}?user_id=...
 GET  /api/sessions?user_id=...
+GET  /api/workspaces?user_id=...
+POST /api/workspaces?user_id=...
+PATCH|DELETE /api/workspaces/{workspace_id}?user_id=...
 ```
 
 `POST /api/runs` returns `202` immediately. The Agent continues if the browser disconnects. Every SSE frame has an `id` equal to the durable SQLite event sequence. EventSource reconnects with `Last-Event-ID`; callers can also send `after` explicitly. History catch-up is subscribed-before-read and sequence-deduplicated, so an event cannot be lost in the handoff from replay to live delivery.
@@ -206,6 +207,11 @@ Unlike the older implementation, disconnecting this response does not cancel the
 ### User and session binding
 
 Run requests accept `user_id` and `session_id`. A session is permanently bound to the first user ID that creates it; cross-user reads, continuation, run inspection, and citation resolution return `403`. These IDs establish application-level ownership, not authentication—production deployments should derive `user_id` from an authenticated principal rather than trusting request input.
+
+`workspace_id` is optional. Sessions created inside a project persist that
+association; sessions without it are shown under Recent. Deleting a project
+removes only the workspace registration and moves its conversations to Recent;
+the selected folder and conversation history are not deleted.
 
 ### Citation detail
 

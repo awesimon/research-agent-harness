@@ -133,6 +133,7 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=20_000)
     user_id: str = Field(default="anonymous", min_length=1, max_length=200)
     session_id: str | None = Field(default=None, min_length=1, max_length=200)
+    workspace_id: str | None = Field(default=None, min_length=1, max_length=200)
     thread_id: str | None = None
     require_sources: bool = True
     retrieval_mode: Literal["auto", "always", "never"] = "auto"
@@ -187,9 +188,20 @@ class SessionSummary(BaseModel):
     session_id: str
     user_id: str
     title: str | None = None
+    workspace_id: str | None = None
     created_at: datetime
     updated_at: datetime
     last_event_seq: int = 0
+
+
+class WorkspaceSummary(BaseModel):
+    workspace_id: str
+    user_id: str
+    path: str
+    title: str
+    session_ids: list[str] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
 
 
 class SkillInfo(BaseModel):

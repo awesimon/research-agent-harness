@@ -891,7 +891,6 @@ window.__ModuleLoader__.load({
 		}
 		//#endregion
 		//#region lib/types/client/DocumentTitle.js
-		const DEFAULT_CLIENT_TITLE = "DSH Local Build";
 		/**
 		* Project the selected durable session title into the browser title and
 		* restore the build-selected product title when unmounted.
@@ -899,7 +898,7 @@ window.__ModuleLoader__.load({
 		* @returns No rendered content.
 		*/
 		function DocumentTitle({ title }) {
-			const productTitle = {}.DSH_CLIENT_TITLE ?? DEFAULT_CLIENT_TITLE;
+			const productTitle = "Research Agent Harness";
 			(0, react.useEffect)(() => {
 				document.title = title === void 0 ? productTitle : `${title} — ${productTitle}`;
 				return () => {

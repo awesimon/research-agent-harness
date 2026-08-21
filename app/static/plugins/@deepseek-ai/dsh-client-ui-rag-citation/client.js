@@ -7,6 +7,47 @@ window.__ModuleLoader__.load({
 		let react_jsx_runtime = require("react/jsx-runtime");
 		let react = require("react");
 		let _deepseek_ai_dsh_client_ui_primitives = require("@deepseek-ai/dsh-client-ui-primitives");
+		//#region \0dsh-css:/Users/simon/Desktop/中日友好/dsh-harness-ui/packages/integration/ui-rag-citation/src/client/Brand.module.css.mjs
+		const css$2 = ".vfK_GW_mark{object-fit:contain;border-radius:7px;width:100%;height:100%;display:block}.vfK_GW_name{color:var(--dsw-alias-label-primary);font:var(--dsw-font-xs-strong-13);white-space:nowrap;line-height:18px;display:inline-block}";
+		const tagId$2 = "@deepseek-ai/dsh-client-ui-rag-citation/Brand.module.css";
+		if (typeof document !== "undefined" && document.querySelector("style[data-plugin-css=" + JSON.stringify(tagId$2) + "]") === null) {
+			const tag = document.createElement("style");
+			tag.dataset.plugin = "@deepseek-ai/dsh-client-ui-rag-citation";
+			tag.dataset.pluginCss = tagId$2;
+			tag.textContent = css$2;
+			document.head.appendChild(tag);
+		}
+		var Brand_module_css_default = {
+			"mark": "vfK_GW_mark",
+			"name": "vfK_GW_name"
+		};
+		//#endregion
+		//#region lib/types/client/Brand.js
+		const BRAND_IMAGE = "/assets/research-agent-mark.png";
+		/** Render the user-provided Research Agent Harness mark at the host size. */
+		function ResearchBrandMark({ size, className }) {
+			return (0, react_jsx_runtime.jsx)("img", {
+				src: BRAND_IMAGE,
+				alt: "",
+				"aria-hidden": "true",
+				className: [Brand_module_css_default.mark, className].filter(Boolean).join(" "),
+				width: size,
+				height: size,
+				style: {
+					width: size,
+					height: size
+				},
+				draggable: false
+			});
+		}
+		/** Render the product name in the upstream sidebar brand-name slot. */
+		function ResearchBrandName() {
+			return (0, react_jsx_runtime.jsx)("span", {
+				className: Brand_module_css_default.name,
+				children: "Research Agent Harness"
+			});
+		}
+		//#endregion
 		//#region \0dsh-css:/Users/simon/Desktop/中日友好/dsh-harness-ui/packages/integration/ui-rag-citation/src/client/RunControls.module.css.mjs
 		const css$1 = "._8jSRyW_controls{align-items:center;gap:4px;display:inline-flex}._8jSRyW_control{height:24px;color:var(--dsw-alias-label-secondary);font:var(--dsw-font-xs-13);white-space:nowrap;cursor:pointer;background:0 0;border:0;border-radius:6px;align-items:center;gap:4px;padding:1px 7px;display:inline-flex}._8jSRyW_control:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}._8jSRyW_control[data-active]{background:var(--dsw-alias-state-business-tertiary);color:var(--dsw-alias-state-business-primary)}._8jSRyW_control:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}";
 		const tagId$1 = "@deepseek-ai/dsh-client-ui-rag-citation/RunControls.module.css";
@@ -182,6 +223,11 @@ window.__ModuleLoader__.load({
 		}
 		/** Enhance only finalized server citation markers; upstream conversation packages stay untouched. */
 		function apply(ctx) {
+			ctx.slots.inject("sidebar.brand.mark", () => ctx.slots.inject("sidebar.brand.name", () => ctx.slots.inject("conversation.hero.brand.mark", function* () {
+				yield ctx.slots.register({ name: "sidebar.brand.mark" }, ResearchBrandMark);
+				yield ctx.slots.register({ name: "sidebar.brand.name" }, ResearchBrandName);
+				yield ctx.slots.register({ name: "conversation.hero.brand.mark" }, ResearchBrandMark);
+			})));
 			ctx.slots.inject("conversation.input.left", () => ctx.slots.register({
 				name: "conversation.input.left",
 				id: "rag-run-controls",

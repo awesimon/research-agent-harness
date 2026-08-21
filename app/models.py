@@ -170,6 +170,7 @@ class RunStartResponse(BaseModel):
     run_id: str
     session_id: str
     user_id: str
+    turn_index: int = Field(ge=0)
     status: RunStatus = "queued"
 
 
@@ -177,6 +178,7 @@ class RunInfo(BaseModel):
     run_id: str
     session_id: str
     user_id: str
+    turn_index: int = Field(ge=0)
     status: RunStatus
     answer_id: str | None = None
     error: dict[str, Any] | None = None
@@ -192,6 +194,9 @@ class SessionSummary(BaseModel):
     created_at: datetime
     updated_at: datetime
     last_event_seq: int = 0
+    running: bool = False
+    active_run_id: str | None = None
+    active_run_turn: int | None = Field(default=None, ge=0)
 
 
 class WorkspaceSummary(BaseModel):

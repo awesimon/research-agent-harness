@@ -105,6 +105,7 @@ class SQLiteStore:
                     id TEXT PRIMARY KEY,
                     thread_id TEXT NOT NULL,
                     user_id TEXT NOT NULL,
+                    turn_index INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL,
                     answer_id TEXT,
                     error_json TEXT,
@@ -136,6 +137,36 @@ class SQLiteStore:
                 self._connection.execute(
                     "ALTER TABLE threads ADD COLUMN workspace_position INTEGER NOT NULL DEFAULT 0"
                 )
+            run_columns = {
+                row["name"]
+                for row in self._connection.execute("PRAGMA table_info(runs)").fetchall()
+            }
+            if "turn_index" not in run_columns:
+                self._connection.execute(
+                    "ALTER TABLE runs ADD COLUMN turn_index INTEGER NOT NULL DEFAULT 0"
+                )
+                thread_rows = self._connection.execute(
+                    "SELECT DISTINCT thread_id FROM runs"
+                ).fetchall()
+                for thread in thread_rows:
+                    run_rows = self._connection.execute(
+                        """
+                        SELECT rowid FROM runs WHERE thread_id=?
+                        ORDER BY created_at ASC, rowid ASC
+                        """,
+                        (thread["thread_id"],),
+                    ).fetchall()
+                    for turn_index, run in enumerate(run_rows):
+                        self._connection.execute(
+                            "UPDATE runs SET turn_index=? WHERE rowid=?",
+                            (turn_index, run["rowid"]),
+                        )
+            self._connection.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS runs_thread_turn
+                ON runs(thread_id, turn_index)
+                """
+            )
             stale_runs = self._connection.execute(
                 "SELECT id, thread_id FROM runs WHERE status IN ('queued', 'running')"
             ).fetchall()
@@ -203,6 +234,15 @@ class SQLiteStore:
         now = utc_now().isoformat()
         title = " ".join(message.split())[:80] or None
         with self._lock, self._connection:
+            turn_index = int(
+                self._connection.execute(
+                    """
+                    SELECT COALESCE(MAX(turn_index), -1) + 1 AS value
+                    FROM runs WHERE thread_id=?
+                    """,
+                    (session_id,),
+                ).fetchone()["value"]
+            )
             if workspace_id is not None:
                 workspace = self._connection.execute(
                     "SELECT id FROM workspaces WHERE id=? AND user_id=?",
@@ -237,10 +277,12 @@ class SQLiteStore:
             )
             self._connection.execute(
                 """
-                INSERT INTO runs(id, thread_id, user_id, status, created_at, updated_at)
-                VALUES (?, ?, ?, 'queued', ?, ?)
+                INSERT INTO runs(
+                    id, thread_id, user_id, turn_index, status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, 'queued', ?, ?)
                 """,
-                (run_id, session_id, user_id, now, now),
+                (run_id, session_id, user_id, turn_index, now, now),
             )
         run = self.get_run(run_id, user_id=user_id)
         if run is None:
@@ -284,6 +326,7 @@ class SQLiteStore:
             run_id=row["id"],
             session_id=row["thread_id"],
             user_id=row["user_id"],
+            turn_index=row["turn_index"],
             status=row["status"],
             answer_id=row["answer_id"],
             error=json.loads(row["error_json"]) if row["error_json"] else None,
@@ -295,9 +338,19 @@ class SQLiteStore:
         with self._lock:
             row = self._connection.execute(
                 """
-                SELECT t.*, COALESCE(MAX(e.sequence), 0) AS last_event_seq
-                FROM threads t LEFT JOIN events e ON e.thread_id=t.id
-                WHERE t.id=? GROUP BY t.id
+                SELECT t.*,
+                    COALESCE((
+                        SELECT MAX(e.sequence) FROM events e WHERE e.thread_id=t.id
+                    ), 0) AS last_event_seq,
+                    active.id AS active_run_id,
+                    active.turn_index AS active_run_turn
+                FROM threads t
+                LEFT JOIN runs active ON active.id=(
+                    SELECT r.id FROM runs r
+                    WHERE r.thread_id=t.id AND r.status IN ('queued', 'running')
+                    ORDER BY r.turn_index DESC LIMIT 1
+                )
+                WHERE t.id=?
                 """,
                 (session_id,),
             ).fetchone()
@@ -315,15 +368,28 @@ class SQLiteStore:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             last_event_seq=row["last_event_seq"],
+            running=row["active_run_id"] is not None,
+            active_run_id=row["active_run_id"],
+            active_run_turn=row["active_run_turn"],
         )
 
     def list_sessions(self, user_id: str, limit: int = 50) -> list[SessionSummary]:
         with self._lock:
             rows = self._connection.execute(
                 """
-                SELECT t.*, COALESCE(MAX(e.sequence), 0) AS last_event_seq
-                FROM threads t LEFT JOIN events e ON e.thread_id=t.id
-                WHERE t.user_id=? GROUP BY t.id
+                SELECT t.*,
+                    COALESCE((
+                        SELECT MAX(e.sequence) FROM events e WHERE e.thread_id=t.id
+                    ), 0) AS last_event_seq,
+                    active.id AS active_run_id,
+                    active.turn_index AS active_run_turn
+                FROM threads t
+                LEFT JOIN runs active ON active.id=(
+                    SELECT r.id FROM runs r
+                    WHERE r.thread_id=t.id AND r.status IN ('queued', 'running')
+                    ORDER BY r.turn_index DESC LIMIT 1
+                )
+                WHERE t.user_id=?
                 ORDER BY t.updated_at DESC LIMIT ?
                 """,
                 (user_id, limit),
@@ -337,6 +403,9 @@ class SQLiteStore:
                 created_at=row["created_at"],
                 updated_at=row["updated_at"],
                 last_event_seq=row["last_event_seq"],
+                running=row["active_run_id"] is not None,
+                active_run_id=row["active_run_id"],
+                active_run_turn=row["active_run_turn"],
             )
             for row in rows
         ]
@@ -657,8 +726,11 @@ class SQLiteStore:
         with self._lock:
             rows = self._connection.execute(
                 """
-                SELECT id, run_id, type, payload_json, created_at, sequence
-                FROM events WHERE thread_id=? AND sequence>?
+                SELECT e.id, e.run_id, e.type, e.payload_json, e.created_at,
+                       e.sequence, r.turn_index
+                FROM events e
+                LEFT JOIN runs r ON r.id=e.run_id
+                WHERE e.thread_id=? AND e.sequence>?
                 ORDER BY sequence ASC LIMIT ?
                 """,
                 (thread_id, after_sequence, limit),
@@ -670,6 +742,7 @@ class SQLiteStore:
                 "session_id": thread_id,
                 "thread_id": thread_id,
                 "run_id": row["run_id"],
+                "conversation_turn": row["turn_index"],
                 "type": row["type"],
                 "payload": json.loads(row["payload_json"]),
                 "created_at": row["created_at"],

@@ -10238,7 +10238,13 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				};
 			}
 			async sessionsList() {
-				return this.json(`/api/sessions?user_id=${encodeURIComponent(this.userId())}&limit=200`);
+				const sessions = await this.json(`/api/sessions?user_id=${encodeURIComponent(this.userId())}&limit=200`);
+				for (const session of sessions) {
+					this.running.set(session.session_id, session.running);
+					if (session.active_run_id === null) this.activeRuns.delete(session.session_id);
+					else this.activeRuns.set(session.session_id, session.active_run_id);
+				}
+				return sessions;
 			}
 			async workspacesList() {
 				return this.json(`/api/workspaces?user_id=${encodeURIComponent(this.userId())}`);
@@ -10280,7 +10286,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							const items = sessions.map((summary) => ({
 								sessionId: summary.session_id,
 								updatedAt: Date.parse(summary.updated_at),
-								running: this.running.get(summary.session_id) === true,
+								running: summary.running,
 								blank: false,
 								...summary.workspace_id === null ? {} : { cwd: paths.get(summary.workspace_id) },
 								projections: {
@@ -10463,10 +10469,11 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				while (!signal.aborted) {
 					try {
 						const sessions = await this.sessionsList();
+						const summariesById = new Map(sessions.map((summary) => [summary.session_id, summary]));
 						for (const summary of sessions) {
 							if (cursors.has(summary.session_id)) continue;
 							cursors.set(summary.session_id, summary.last_event_seq);
-							yield {
+							if (summary.running) yield {
 								rpcId: this.mintRpcId(),
 								payload: {
 									type: "session/subscribed",
@@ -10476,6 +10483,8 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							};
 						}
 						for (const [sessionId, cursor] of cursors) {
+							const summary = summariesById.get(sessionId);
+							if (summary === void 0 || summary.last_event_seq <= cursor) continue;
 							const events = await this.eventsList(sessionId, cursor);
 							for (const event of events) {
 								cursors.set(sessionId, harnessSeq(event));
@@ -10537,7 +10546,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							knownWorkspaceIds = nextIds;
 						}
 						for (const summary of sessions) {
-							const running = this.running.get(summary.session_id) === true;
+							const running = summary.running;
 							if (!known.has(summary.session_id)) yield {
 								rpcId: this.mintRpcId(),
 								payload: {
@@ -10589,8 +10598,8 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				const seq = (harnessSeq(event) - 1) * 2;
 				const time = eventTime(event);
 				const data = event.payload;
-				const turn = Math.max(1, asNumber(data.turn, 1));
-				const step = turn;
+				const turn = Math.max(0, asNumber(event.conversation_turn, 0));
+				const step = Math.max(0, asNumber(data.turn, 1) - 1);
 				let secondary = sessionEvent({
 					type: "harness/event",
 					seq: seq + 1,
@@ -10645,7 +10654,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							seq,
 							time,
 							data: {
-								turn: 1,
+								turn,
 								step
 							}
 						};
@@ -10657,7 +10666,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							seq,
 							time,
 							data: {
-								turn: 1,
+								turn,
 								step,
 								chunk: {
 									type: event.type === "reasoning_delta" ? "reasoning-delta" : "text-delta",
@@ -10692,7 +10701,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							seq,
 							time,
 							data: {
-								turn: 1,
+								turn,
 								step,
 								message: {
 									id: asString(data.message_id) || `assistant-${event.id}`,
@@ -10715,7 +10724,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							seq: seq + 1,
 							time,
 							data: {
-								turn: 1,
+								turn,
 								step
 							}
 						});
@@ -10728,7 +10737,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							seq,
 							time,
 							data: {
-								turn: 1,
+								turn,
 								step,
 								message: {
 									id: answerId || `answer-${event.id}`,
@@ -10754,7 +10763,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							seq,
 							time,
 							data: {
-								turn: 1,
+								turn,
 								step,
 								callId: asString(data.tool_call_id),
 								name: asString(data.tool),
@@ -10769,7 +10778,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							seq,
 							time,
 							data: {
-								turn: 1,
+								turn,
 								step,
 								message: {
 									id: `tool-${event.id}`,
@@ -10810,7 +10819,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							seq,
 							time,
 							data: {
-								turn: 1,
+								turn,
 								reason: event.type === "run_completed" ? { kind: "completed" } : event.type === "run_cancelled" ? {
 									kind: "aborted",
 									reason: { kind: "user" }

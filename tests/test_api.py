@@ -68,6 +68,7 @@ def test_durable_run_session_history_and_user_ownership(tmp_path: Path) -> None:
         )
         assert started_response.status_code == 202
         started = started_response.json()
+        assert started["turn_index"] == 0
 
         for _ in range(100):
             run = client.get(
@@ -84,6 +85,7 @@ def test_durable_run_session_history_and_user_ownership(tmp_path: Path) -> None:
             params={"user_id": "user-a"},
         ).json()
         assert events[-1]["type"] == "run_completed"
+        assert {event["conversation_turn"] for event in events} == {0}
         replay = client.get(
             f"/api/sessions/{started['session_id']}/events",
             params={"user_id": "user-a", "after": events[-2]["seq"]},
@@ -91,11 +93,78 @@ def test_durable_run_session_history_and_user_ownership(tmp_path: Path) -> None:
         assert [event["type"] for event in replay] == ["run_completed"]
         sessions = client.get("/api/sessions", params={"user_id": "user-a"}).json()
         assert sessions[0]["session_id"] == started["session_id"]
+        assert sessions[0]["running"] is False
+        assert sessions[0]["active_run_id"] is None
         forbidden = client.get(
             f"/api/sessions/{started['session_id']}/events",
             params={"user_id": "user-b"},
         )
         assert forbidden.status_code == 403
+
+
+def test_session_summary_exposes_durable_active_run(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "active.db")
+    run = store.create_run(
+        run_id="run-active",
+        session_id="session-active",
+        user_id="user-a",
+        message="keep running",
+    )
+    summary = store.get_session("session-active", user_id="user-a")
+    assert summary is not None
+    assert summary.running is True
+    assert summary.active_run_id == run.run_id
+    assert summary.active_run_turn == run.turn_index == 0
+
+    store.update_run(run.run_id, status="completed")
+    settled = store.get_session("session-active", user_id="user-a")
+    assert settled is not None
+    assert settled.running is False
+    assert settled.active_run_id is None
+    store.close()
+
+
+def test_repeated_runs_get_stable_conversation_turns(tmp_path: Path) -> None:
+    app = create_app(settings=settings(tmp_path), llm=SimpleLLM())
+    with TestClient(app) as client:
+        first = client.post(
+            "/api/runs",
+            json={"message": "first", "user_id": "user-a", "require_sources": False},
+        ).json()
+        session_id = first["session_id"]
+
+        for _ in range(100):
+            first_info = client.get(
+                f"/api/runs/{first['run_id']}", params={"user_id": "user-a"}
+            ).json()
+            if first_info["status"] == "completed":
+                break
+            time.sleep(0.01)
+
+        second = client.post(
+            "/api/runs",
+            json={
+                "message": "second",
+                "user_id": "user-a",
+                "session_id": session_id,
+                "require_sources": False,
+            },
+        ).json()
+        assert (first["turn_index"], second["turn_index"]) == (0, 1)
+
+        for _ in range(100):
+            second_info = client.get(
+                f"/api/runs/{second['run_id']}", params={"user_id": "user-a"}
+            ).json()
+            if second_info["status"] == "completed":
+                break
+            time.sleep(0.01)
+
+        events = client.get(
+            f"/api/sessions/{session_id}/events", params={"user_id": "user-a"}
+        ).json()
+        starts = [event for event in events if event["type"] == "run_started"]
+        assert [event["conversation_turn"] for event in starts] == [0, 1]
 
 
 def test_workspace_projects_and_recent_sessions(tmp_path: Path) -> None:

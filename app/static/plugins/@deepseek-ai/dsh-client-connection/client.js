@@ -10385,7 +10385,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							const result = await this.json(`/api/workspaces?user_id=${encodeURIComponent(this.userId())}`, {
 								method: "POST",
 								headers: { "content-type": "application/json" },
-								body: JSON.stringify({ path: asString(args.path) })
+								body: JSON.stringify({ title: asString(args.path) })
 							});
 							return this.ok({
 								workspace: this.projectWorkspace(result.workspace),

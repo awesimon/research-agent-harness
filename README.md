@@ -102,10 +102,10 @@ timeline.
 It directly uses
 the MIT-licensed `@deepseek-ai/dsh-client-ui-primitives` package for Markdown,
 code highlighting, disclosure rows, JSON inspection, hover cards, icons, and
-state indicators. The FastAPI/SSE adapter and workspace persistence remain
-project-specific; the display layer reuses DeepSeek Harness' Cordis runtime,
-RPC contracts, Session object layer, `ui-workspace`, and native
-directory-picker surface.
+state indicators. The FastAPI/SSE adapter and project persistence remain
+application-specific; the display layer reuses DeepSeek Harness' Cordis
+runtime, RPC contracts, Session object layer, and `ui-workspace`. The retained
+local-workspace adapter is not exposed in the current SaaS profile.
 
 DeepSeek names and brand assets are not used as product identity. Upstream
 attribution and the MIT notice are in `frontend/THIRD_PARTY_NOTICES.md`.
@@ -211,7 +211,9 @@ Run requests accept `user_id` and `session_id`. A session is permanently bound t
 `workspace_id` is optional. Sessions created inside a project persist that
 association; sessions without it are shown under Recent. Deleting a project
 removes only the workspace registration and moves its conversations to Recent;
-the selected folder and conversation history are not deleted.
+conversation history is not deleted. Projects are SaaS-side conversation
+groups and do not select or store a user directory. The underlying workspace
+path contract remains available for a future local-workspace mode.
 
 ### Citation detail
 

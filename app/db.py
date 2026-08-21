@@ -402,6 +402,40 @@ class SQLiteStore:
         )
         return workspace, created
 
+    def create_project_group(self, *, user_id: str, title: str) -> tuple[WorkspaceSummary, bool]:
+        """Create a SaaS project grouping without binding it to a local directory.
+
+        The workspace registry remains the durable grouping primitive used by
+        the Cordis client. A virtual path preserves its wire contract while
+        keeping the local-workspace implementation available for a future UI.
+        """
+        now = utc_now().isoformat()
+        with self._lock, self._connection:
+            existing = self._connection.execute(
+                "SELECT id FROM workspaces WHERE user_id=? AND title=?",
+                (user_id, title),
+            ).fetchone()
+            created = existing is None
+            if existing is None:
+                workspace_id = f"ws_{uuid4().hex}"
+                next_position = self._connection.execute(
+                    "SELECT COALESCE(MAX(position), -1) + 1 AS value FROM workspaces WHERE user_id=?",
+                    (user_id,),
+                ).fetchone()["value"]
+                self._connection.execute(
+                    """
+                    INSERT INTO workspaces(id, user_id, path, title, position, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (workspace_id, user_id, f"project://{workspace_id}", title, next_position, now, now),
+                )
+            else:
+                workspace_id = existing["id"]
+        workspace = next(
+            item for item in self.list_workspaces(user_id) if item.workspace_id == workspace_id
+        )
+        return workspace, created
+
     def rename_workspace(self, *, workspace_id: str, user_id: str, title: str) -> WorkspaceSummary:
         with self._lock, self._connection:
             row = self._connection.execute(

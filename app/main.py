@@ -45,7 +45,10 @@ class LoadSkillInput(BaseModel):
 
 
 class WorkspaceCreateInput(BaseModel):
-    path: str = Field(min_length=1, max_length=4096)
+    # SaaS clients create a project group by title. ``path`` remains available
+    # for the dormant local-workspace flow so it can be re-enabled later.
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    path: str | None = Field(default=None, min_length=1, max_length=4096)
 
 
 class WorkspaceRenameInput(BaseModel):
@@ -344,6 +347,14 @@ def create_app(
         request: WorkspaceCreateInput,
         user_id: str = Query(default="anonymous", min_length=1, max_length=200),
     ) -> dict[str, Any]:
+        if request.title is not None:
+            title = request.title.strip()
+            if not title:
+                raise HTTPException(status_code=422, detail="Project name cannot be blank")
+            workspace, created = store.create_project_group(user_id=user_id, title=title)
+            return {"workspace": workspace.model_dump(mode="json"), "created": created}
+        if request.path is None:
+            raise HTTPException(status_code=422, detail="Either project title or workspace path is required")
         try:
             path = Path(request.path).expanduser().resolve(strict=True)
         except (OSError, RuntimeError) as exc:

@@ -99,19 +99,26 @@ def test_durable_run_session_history_and_user_ownership(tmp_path: Path) -> None:
 
 
 def test_workspace_projects_and_recent_sessions(tmp_path: Path) -> None:
-    workspace_path = tmp_path / "research-project"
-    workspace_path.mkdir()
     app = create_app(settings=settings(tmp_path), llm=SimpleLLM())
     with TestClient(app) as client:
         created = client.post(
             "/api/workspaces",
             params={"user_id": "user-a"},
-            json={"path": str(workspace_path)},
+            json={"title": "research-project"},
         )
         assert created.status_code == 200
         workspace = created.json()["workspace"]
         assert workspace["title"] == "research-project"
+        assert workspace["path"].startswith("project://ws_")
         assert created.json()["created"] is True
+
+        duplicate = client.post(
+            "/api/workspaces",
+            params={"user_id": "user-a"},
+            json={"title": "research-project"},
+        )
+        assert duplicate.json()["created"] is False
+        assert duplicate.json()["workspace"]["workspace_id"] == workspace["workspace_id"]
 
         project_run = client.post(
             "/api/runs",

@@ -83,6 +83,27 @@ class Citation(BaseModel):
     source_type: str
     locator_label: str | None = None
     open_url: str | None = None
+    source_ids: list[str] = Field(default_factory=list)
+    start_index: int = Field(default=0, ge=0)
+    end_index: int = Field(default=0, ge=0)
+
+
+class UrlCitationAnnotation(BaseModel):
+    """OpenAI Responses-compatible URL citation annotation."""
+
+    type: Literal["url_citation"] = "url_citation"
+    start_index: int = Field(ge=0)
+    end_index: int = Field(ge=0)
+    url: str
+    title: str
+
+
+class OutputText(BaseModel):
+    """OpenAI Responses-compatible assistant text content part."""
+
+    type: Literal["output_text"] = "output_text"
+    text: str
+    annotations: list[UrlCitationAnnotation] = Field(default_factory=list)
 
 
 class CitationDetail(Citation):
@@ -91,8 +112,9 @@ class CitationDetail(Citation):
 
 class CitationValidation(BaseModel):
     valid: bool
+    cited_source_ids: list[str] = Field(default_factory=list)
+    invalid_source_ids: list[str] = Field(default_factory=list)
     cited_evidence_ids: list[str] = Field(default_factory=list)
-    invalid_evidence_ids: list[str] = Field(default_factory=list)
     uncited_factual_claims: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -156,7 +178,7 @@ class ChatResponse(BaseModel):
     session_id: str
     user_id: str
     run_id: str
-    answer: str
+    content: list[OutputText]
     citations: list[Citation]
     validation: CitationValidation
     usage: dict[str, int] = Field(default_factory=dict)

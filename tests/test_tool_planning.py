@@ -4,6 +4,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from app.db import SQLiteStore
+from app.harness.citations import citation_marker
 from app.harness.context import ContextCompiler
 from app.harness.loop import AgentHarness
 from app.harness.skills import SkillManager
@@ -43,8 +44,10 @@ class ParallelPlanningLLM:
             )
         return LLMResponse(
             content=(
-                "Independent source A supports the result. [[cite:ev_a]] "
-                "Independent source B supports the result. [[cite:ev_b]]"
+                "Independent source A supports the result. "
+                f"{citation_marker('turn0block0')} "
+                "Independent source B supports the result. "
+                f"{citation_marker('turn1block0')}"
             )
         )
 
@@ -62,7 +65,12 @@ class DuplicatePlanningLLM:
                     ToolCall(id="b", name="search", arguments={"query": "same"}),
                 ]
             )
-        return LLMResponse(content="Independent source A supports the result. [[cite:ev_a]]")
+        return LLMResponse(
+            content=(
+                "Independent source A supports the result. "
+                + citation_marker("turn0block0")
+            )
+        )
 
 
 def test_independent_tools_execute_concurrently(tmp_path: Path) -> None:
@@ -147,4 +155,3 @@ def test_equivalent_tool_calls_are_deduplicated(tmp_path: Path) -> None:
         store.close()
 
     asyncio.run(scenario())
-

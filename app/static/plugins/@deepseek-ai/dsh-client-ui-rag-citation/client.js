@@ -4,8 +4,8 @@ window.__ModuleLoader__.load({
 		var module = { exports: {} };
 		var exports = module.exports;
 		Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
-		let react_jsx_runtime = require("react/jsx-runtime");
 		let react = require("react");
+		let react_jsx_runtime = require("react/jsx-runtime");
 		let _deepseek_ai_dsh_client_ui_primitives = require("@deepseek-ai/dsh-client-ui-primitives");
 		//#region \0dsh-css:/Users/simon/Desktop/中日友好/dsh-harness-ui/packages/integration/ui-rag-citation/src/client/Brand.module.css.mjs
 		const css$2 = ".vfK_GW_mark{object-fit:contain;border-radius:7px;width:100%;height:100%;display:block}.vfK_GW_name{color:var(--dsw-alias-label-primary);font:var(--dsw-font-xs-strong-13);white-space:nowrap;line-height:18px;display:inline-block}";
@@ -105,9 +105,9 @@ window.__ModuleLoader__.load({
 			});
 		}
 		//#endregion
-		//#region \0dsh-css:/Users/simon/Desktop/中日友好/dsh-harness-ui/packages/integration/ui-rag-citation/src/client/CitationBadge.module.css.mjs
-		const css = ".fAHdPa_badge{background:var(--dsw-alias-state-business-tertiary);min-width:1.35rem;height:1.25rem;color:var(--dsw-alias-state-business-primary);font:inherit;vertical-align:.08em;cursor:pointer;border:0;border-radius:999px;justify-content:center;align-items:center;margin:0 .12rem;padding:0 .35rem;font-size:.75rem;font-weight:600;line-height:1;display:inline-flex;position:relative}.fAHdPa_badge:hover,.fAHdPa_badge:focus-visible{background:var(--dsw-alias-interactive-bg-hover-solid);outline:none}.fAHdPa_tooltip{z-index:1000;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-specific-menu);width:min(22rem,100vw - 2rem);box-shadow:var(--dsw-shadow-lv3);color:var(--dsw-alias-label-primary);text-align:left;white-space:normal;opacity:0;visibility:hidden;pointer-events:none;border-radius:.75rem;padding:.75rem .85rem;transition:opacity .12s,transform .12s,visibility .12s;position:absolute;bottom:calc(100% + .55rem);left:50%;transform:translate(-50%,.25rem)}.fAHdPa_badge:hover .fAHdPa_tooltip,.fAHdPa_badge:focus-visible .fAHdPa_tooltip{opacity:1;visibility:visible;transform:translate(-50%)}.fAHdPa_title{margin-bottom:.3rem;font-size:.82rem;font-weight:650;line-height:1.35;display:block}.fAHdPa_meta{color:var(--dsw-alias-label-tertiary);margin-bottom:.42rem;font-size:.72rem;line-height:1.35;display:block}.fAHdPa_summary{color:var(--dsw-alias-label-secondary);-webkit-line-clamp:5;-webkit-box-orient:vertical;font-size:.76rem;font-weight:400;line-height:1.5;display:-webkit-box;overflow:hidden}@media (prefers-reduced-motion:reduce){.fAHdPa_tooltip{transition:none}}";
-		const tagId = "@deepseek-ai/dsh-client-ui-rag-citation/CitationBadge.module.css";
+		//#region \0dsh-css:/Users/simon/Desktop/中日友好/dsh-harness-ui/packages/integration/ui-rag-citation/src/client/Citation.module.css.mjs
+		const css = ".E9UxZW_pill{box-sizing:border-box;background:var(--dsw-alias-fill-tsp-gray-main);max-width:150px;height:24px;color:var(--dsw-alias-label-secondary);text-overflow:ellipsis;white-space:nowrap;border-radius:12px;justify-content:center;align-items:center;padding:0 9px;font-size:12px;font-weight:400;line-height:24px;text-decoration:none;display:inline-flex;overflow:hidden}.E9UxZW_pill:hover,.E9UxZW_pill:focus{color:var(--dsw-alias-label-primary);outline:none;text-decoration:none}.E9UxZW_pill:focus-visible{box-shadow:0 0 0 2px var(--dsw-alias-state-business-primary)}.E9UxZW_card{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);width:min(380px,100vw - 16px);padding:0;overflow:hidden}.E9UxZW_preview{box-sizing:border-box;width:100%;color:var(--dsw-alias-label-primary);flex-direction:column;gap:7px;padding:14px 16px;text-decoration:none;display:flex}.E9UxZW_preview:hover,.E9UxZW_preview:focus-visible{background:var(--dsw-alias-fill-tsp-gray-main);outline:none}.E9UxZW_source{color:var(--dsw-alias-label-secondary);align-items:center;gap:7px;font-size:13px;line-height:18px;display:flex}.E9UxZW_dot{background:var(--dsw-alias-state-business-primary);border-radius:50%;flex:none;width:8px;height:8px}.E9UxZW_title{color:var(--dsw-alias-label-primary);-webkit-line-clamp:2;-webkit-box-orient:vertical;font-size:14px;font-weight:500;line-height:20px;display:-webkit-box;overflow:hidden}.E9UxZW_url{color:var(--dsw-alias-label-tertiary);text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:18px;overflow:hidden}";
+		const tagId = "@deepseek-ai/dsh-client-ui-rag-citation/Citation.module.css";
 		if (typeof document !== "undefined" && document.querySelector("style[data-plugin-css=" + JSON.stringify(tagId) + "]") === null) {
 			const tag = document.createElement("style");
 			tag.dataset.plugin = "@deepseek-ai/dsh-client-ui-rag-citation";
@@ -115,29 +115,94 @@ window.__ModuleLoader__.load({
 			tag.textContent = css;
 			document.head.appendChild(tag);
 		}
-		var CitationBadge_module_css_default = {
-			"badge": "fAHdPa_badge",
-			"meta": "fAHdPa_meta",
-			"summary": "fAHdPa_summary",
-			"title": "fAHdPa_title",
-			"tooltip": "fAHdPa_tooltip"
+		var Citation_module_css_default = {
+			"card": "E9UxZW_card",
+			"dot": "E9UxZW_dot",
+			"pill": "E9UxZW_pill",
+			"preview": "E9UxZW_preview",
+			"source": "E9UxZW_source",
+			"title": "E9UxZW_title",
+			"url": "E9UxZW_url"
 		};
 		//#endregion
+		//#region lib/types/client/Citation.js
+		/** Rich citation presentation owned by the Agentic RAG Cordis plugin. */
+		const SOURCE_NAMES = {
+			"arxiv.org": "arXiv",
+			"doi.org": "DOI",
+			"github.com": "GitHub",
+			"openai.com": "OpenAI",
+			"developers.openai.com": "OpenAI",
+			"pubmed.ncbi.nlm.nih.gov": "PubMed"
+		};
+		function sourceName(href) {
+			const hostname = new URL(href).hostname.toLowerCase().replace(/^www\./, "");
+			const knownName = SOURCE_NAMES[hostname];
+			if (knownName !== void 0) return knownName;
+			const label = hostname.split(".")[0] ?? hostname;
+			return label.length === 0 ? hostname : `${label[0]?.toUpperCase() ?? ""}${label.slice(1)}`;
+		}
+		function previewUrl(href) {
+			const parsed = new URL(href);
+			const path = `${parsed.pathname}${parsed.search}`;
+			return path === "/" ? parsed.hostname : `${parsed.hostname}${path}`;
+		}
+		/** Render one validated OpenAI URL citation as a source pill and linked preview. */
+		function Citation({ annotation, displayIndex, href }) {
+			const source = sourceName(href);
+			return (0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.HoverCard, {
+				inline: true,
+				placement: "below",
+				openDelayMs: 240,
+				cardClassName: Citation_module_css_default.card,
+				anchor: (0, react_jsx_runtime.jsx)("a", {
+					className: Citation_module_css_default.pill,
+					href,
+					target: "_blank",
+					rel: "noopener noreferrer",
+					"aria-label": `Source ${String(displayIndex)}: ${annotation.title}`,
+					children: source
+				}),
+				content: (0, react_jsx_runtime.jsxs)("a", {
+					className: Citation_module_css_default.preview,
+					href,
+					target: "_blank",
+					rel: "noopener noreferrer",
+					"aria-label": `Open source ${String(displayIndex)}: ${annotation.title}`,
+					children: [
+						(0, react_jsx_runtime.jsxs)("span", {
+							className: Citation_module_css_default.source,
+							children: [(0, react_jsx_runtime.jsx)("span", {
+								className: Citation_module_css_default.dot,
+								"aria-hidden": "true"
+							}), source]
+						}),
+						(0, react_jsx_runtime.jsx)("span", {
+							className: Citation_module_css_default.title,
+							children: annotation.title
+						}),
+						(0, react_jsx_runtime.jsx)("span", {
+							className: Citation_module_css_default.url,
+							children: previewUrl(href)
+						})
+					]
+				})
+			});
+		}
+		//#endregion
 		//#region lib/types/client/index.js
-		/** Inline citation affordances for server-compiled Agentic RAG answers. */
-		const MARKER = /\{\{cite:([^}:\s]+):(cit_\d+)\}\}/g;
-		const RAW_EVIDENCE_MARKER = /\{\{cite:(?:(?:[^}:\s]+):)?ev_[^}]*\}\}/g;
+		/** Agentic RAG branding and run controls for the Python Harness profile. */
 		const RUN_MODE_STORAGE_KEY = "rag-harness-run-mode";
 		const THINKING_MODE_STORAGE_KEY = "rag-harness-thinking-mode";
 		/** Cordis plugin name. */
 		const name = "client-ui-rag-citation";
-		/** This browser enhancer contributes controls through the conversation slot registry. */
+		/** This integration contributes RAG branding and controls through UI slots. */
 		const inject = ["slots"];
 		function readPreferences() {
 			try {
 				return {
-					runMode: globalThis.localStorage?.getItem(RUN_MODE_STORAGE_KEY) === "research" ? "research" : "standard",
-					thinkingMode: globalThis.localStorage?.getItem(THINKING_MODE_STORAGE_KEY) === "true"
+					runMode: globalThis.localStorage.getItem(RUN_MODE_STORAGE_KEY) === "research" ? "research" : "standard",
+					thinkingMode: globalThis.localStorage.getItem(THINKING_MODE_STORAGE_KEY) === "true"
 				};
 			} catch {
 				return {
@@ -148,83 +213,15 @@ window.__ModuleLoader__.load({
 		}
 		function writePreferences(preferences) {
 			try {
-				globalThis.localStorage?.setItem(RUN_MODE_STORAGE_KEY, preferences.runMode);
-				globalThis.localStorage?.setItem(THINKING_MODE_STORAGE_KEY, String(preferences.thinkingMode));
+				globalThis.localStorage.setItem(RUN_MODE_STORAGE_KEY, preferences.runMode);
+				globalThis.localStorage.setItem(THINKING_MODE_STORAGE_KEY, String(preferences.thinkingMode));
 			} catch {}
 		}
-		function registry() {
-			return globalThis.__RAG_CITATION_REGISTRY__ ?? /* @__PURE__ */ new Map();
-		}
-		function badge(document, citation) {
-			const button = document.createElement("button");
-			button.type = "button";
-			button.className = CitationBadge_module_css_default.badge ?? "";
-			button.dataset.ragCitation = citation.id;
-			button.setAttribute("aria-label", `引用 ${String(citation.display_index)}：${citation.source_title}`);
-			button.append(document.createTextNode(`[${String(citation.display_index)}]`));
-			const tooltip = document.createElement("span");
-			tooltip.className = CitationBadge_module_css_default.tooltip ?? "";
-			tooltip.setAttribute("role", "tooltip");
-			const title = document.createElement("span");
-			title.className = CitationBadge_module_css_default.title ?? "";
-			title.textContent = citation.source_title;
-			const meta = document.createElement("span");
-			meta.className = CitationBadge_module_css_default.meta ?? "";
-			meta.textContent = [
-				citation.source_type,
-				citation.locator_label,
-				citation.verification_status
-			].filter(Boolean).join(" · ");
-			const summary = document.createElement("span");
-			summary.className = CitationBadge_module_css_default.summary ?? "";
-			summary.textContent = citation.support_summary || citation.claim;
-			tooltip.append(title, meta, summary);
-			button.append(tooltip);
-			if (citation.open_url !== null && citation.open_url !== void 0 && citation.open_url !== "") {
-				button.title = "打开来源";
-				button.addEventListener("click", () => {
-					globalThis.open(citation.open_url ?? "", "_blank", "noopener,noreferrer");
-				});
-			}
-			return button;
-		}
-		function enhance(root) {
-			const document = root.ownerDocument ?? globalThis.document;
-			if (document === void 0) return;
-			const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-			const candidates = [];
-			for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
-				if (!(node instanceof Text) || !node.data.includes("{{cite:")) continue;
-				const parent = node.parentElement;
-				if (parent === null || parent.closest("[data-rag-citation]") !== null) continue;
-				if (parent.closest("script, style, textarea") !== null) continue;
-				candidates.push(node);
-			}
-			const citations = registry();
-			for (const node of candidates) {
-				const content = node.data.replace(RAW_EVIDENCE_MARKER, "");
-				MARKER.lastIndex = 0;
-				let cursor = 0;
-				let match;
-				const fragment = document.createDocumentFragment();
-				let replaced = false;
-				while ((match = MARKER.exec(content)) !== null) {
-					const answerId = match[1] ?? "";
-					const citationId = match[2] ?? "";
-					const citation = citations.get(`${answerId}:${citationId}`);
-					if (citation === void 0) continue;
-					fragment.append(document.createTextNode(content.slice(cursor, match.index)));
-					fragment.append(badge(document, citation));
-					cursor = match.index + match[0].length;
-					replaced = true;
-				}
-				if (!replaced && content === node.data) continue;
-				fragment.append(document.createTextNode(content.slice(cursor)));
-				node.replaceWith(fragment);
-			}
-		}
-		/** Enhance only finalized server citation markers; upstream conversation packages stay untouched. */
+		const renderCitation = (props) => (0, react.createElement)(Citation, props);
+		/** Register profile branding, controls, and structured-citation presentation. */
 		function apply(ctx) {
+			const citationPresentation = { render: renderCitation };
+			ctx.effect(() => ctx.reflect.provide("chatCitationPresentation", citationPresentation), "ui-rag-citation: citation presentation service");
 			ctx.slots.inject("sidebar.brand.mark", () => ctx.slots.inject("sidebar.brand.name", () => ctx.slots.inject("conversation.hero.brand.mark", function* () {
 				yield ctx.slots.register({ name: "sidebar.brand.mark" }, ResearchBrandMark);
 				yield ctx.slots.register({ name: "sidebar.brand.name" }, ResearchBrandName);
@@ -239,29 +236,6 @@ window.__ModuleLoader__.load({
 					writePreferences
 				})
 			}, RunControls));
-			ctx.effect(() => {
-				let queued = false;
-				const schedule = () => {
-					if (queued) return;
-					queued = true;
-					queueMicrotask(() => {
-						queued = false;
-						enhance(document.body);
-					});
-				};
-				const observer = new MutationObserver(schedule);
-				observer.observe(document.body, {
-					childList: true,
-					subtree: true,
-					characterData: true
-				});
-				globalThis.addEventListener("rag:citations", schedule);
-				schedule();
-				return () => {
-					observer.disconnect();
-					globalThis.removeEventListener("rag:citations", schedule);
-				};
-			}, "ui-rag-citation: inline badges");
 		}
 		//#endregion
 		exports.apply = apply;

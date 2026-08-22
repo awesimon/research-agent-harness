@@ -38,12 +38,16 @@ describe('event projection', () => {
       event(4, 'reasoning_delta', { message_id: 'msg-1', turn: 1, delta: 'more' }),
       event(5, 'assistant_delta', { message_id: 'msg-1', turn: 1, delta: 'answer' }),
       event(6, 'llm_message', { message_id: 'msg-1', turn: 1, reasoning: 'think more', content: 'answer' }),
-      event(7, 'run_completed', { answer_id: 'ans-1', answer: 'answer', citations: [], turns: 1, usage: {} }),
+      event(7, 'run_completed', {
+        answer_id: 'ans-1',
+        content: [{ type: 'output_text', text: 'answer', annotations: [] }],
+        citations: [], turns: 1, usage: {},
+      }),
     ]
     const result = events.reduce(foldEvent, EMPTY_PROJECTION)
     expect(result.chat.map(item => item.kind)).toEqual(['user', 'run'])
     expect(result.trajectory.map(node => node.kind)).toEqual(['user', 'reasoning', 'assistant'])
-    expect(result.runs['run-1']?.answer?.answer).toBe('answer')
+    expect(result.runs['run-1']?.answer?.content[0]?.text).toBe('answer')
     expect(result.runs['run-1']?.draft).toBe('')
     expect(result.runs['run-1']?.draftStreaming).toBe(false)
   })
@@ -80,10 +84,7 @@ describe('event projection', () => {
     expect(result.runs['run-1']?.draftStreaming).toBe(false)
   })
 
-  it('buffers partial evidence citation markers during streaming', () => {
-    expect(visibleAssistantText('Answer [[')).toBe('Answer ')
-    expect(visibleAssistantText('Answer [[cit')).toBe('Answer ')
-    expect(visibleAssistantText('Answer [[cite:ev_123')).toBe('Answer ')
-    expect(visibleAssistantText('Answer [[cite:ev_123]] next')).toBe('Answer  next')
+  it('keeps already-sanitized streaming text unchanged', () => {
+    expect(visibleAssistantText('Answer in progress')).toBe('Answer in progress')
   })
 })

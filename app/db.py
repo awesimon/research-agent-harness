@@ -12,6 +12,7 @@ from app.models import (
     CitationValidation,
     Evidence,
     HarnessEvent,
+    OutputText,
     RunInfo,
     SessionSummary,
     WorkspaceSummary,
@@ -95,6 +96,7 @@ class SQLiteStore:
                     run_id TEXT NOT NULL,
                     raw_answer TEXT NOT NULL,
                     rendered_answer TEXT NOT NULL,
+                    output_json TEXT NOT NULL,
                     citations_json TEXT NOT NULL,
                     validation_json TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -136,6 +138,15 @@ class SQLiteStore:
             if "workspace_position" not in columns:
                 self._connection.execute(
                     "ALTER TABLE threads ADD COLUMN workspace_position INTEGER NOT NULL DEFAULT 0"
+                )
+            answer_columns = {
+                row["name"]
+                for row in self._connection.execute("PRAGMA table_info(answers)").fetchall()
+            }
+            if "output_json" not in answer_columns:
+                self._connection.execute(
+                    "ALTER TABLE answers ADD COLUMN output_json TEXT NOT NULL "
+                    "DEFAULT '{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}'"
                 )
             run_columns = {
                 row["name"]
@@ -195,6 +206,88 @@ class SQLiteStore:
                             }
                         ),
                         interrupted_at,
+                    ),
+                )
+            self._repair_noncanonical_citation_outputs()
+
+    def _repair_noncanonical_citation_outputs(self) -> None:
+        """Recompile persisted provider-specific citation tags into annotations."""
+        from app.harness.citations import CitationCompiler, CitationSource
+
+        rows = self._connection.execute(
+            """
+            SELECT id, run_id, raw_answer FROM answers
+            WHERE raw_answer LIKE '%[cite]turn%' OR raw_answer LIKE '%[](cite turn%'
+            """
+        ).fetchall()
+        compiler = CitationCompiler()
+        for row in rows:
+            evidence_rows = self._connection.execute(
+                "SELECT id, evidence_json FROM evidence WHERE run_id=?",
+                (row["run_id"],),
+            ).fetchall()
+            evidence = {
+                item["id"]: Evidence.model_validate_json(item["evidence_json"])
+                for item in evidence_rows
+            }
+            source_map: dict[str, CitationSource] = {}
+            tool_events = self._connection.execute(
+                "SELECT payload_json FROM events WHERE run_id=? AND type='tool_result'",
+                (row["run_id"],),
+            ).fetchall()
+            for event in tool_events:
+                payload = json.loads(event["payload_json"])
+                source_ids = payload.get("citation_source_ids") or []
+                evidence_ids = payload.get("evidence_ids") or []
+                for source_id, evidence_id in zip(source_ids, evidence_ids, strict=False):
+                    item = evidence.get(evidence_id)
+                    if item is not None:
+                        source_map[source_id] = CitationSource(
+                            source_id=source_id, evidence=item
+                        )
+            if not source_map:
+                continue
+            compiled = compiler.compile(row["raw_answer"], source_map)
+            if not compiled.citations:
+                continue
+            citations_payload = [
+                item.model_dump(mode="json") for item in compiled.citations
+            ]
+            validation_payload = compiled.validation.model_dump(mode="json")
+            output_payload = compiled.output_text.model_dump(mode="json")
+            self._connection.execute(
+                """
+                UPDATE answers
+                SET rendered_answer=?, output_json=?, citations_json=?, validation_json=?
+                WHERE id=?
+                """,
+                (
+                    compiled.output_text.text,
+                    json.dumps(output_payload, ensure_ascii=False),
+                    json.dumps(citations_payload, ensure_ascii=False),
+                    json.dumps(validation_payload, ensure_ascii=False),
+                    row["id"],
+                ),
+            )
+            answer_events = self._connection.execute(
+                """
+                SELECT sequence, payload_json FROM events
+                WHERE run_id=? AND type IN ('answer_completed', 'run_completed')
+                """,
+                (row["run_id"],),
+            ).fetchall()
+            for event in answer_events:
+                payload = json.loads(event["payload_json"])
+                if payload.get("answer_id") != row["id"]:
+                    continue
+                payload["content"] = [output_payload]
+                payload["citations"] = citations_payload
+                payload["validation"] = validation_payload
+                self._connection.execute(
+                    "UPDATE events SET payload_json=? WHERE sequence=?",
+                    (
+                        json.dumps(payload, ensure_ascii=False),
+                        event["sequence"],
                     ),
                 )
 
@@ -651,7 +744,7 @@ class SQLiteStore:
         thread_id: str,
         run_id: str,
         raw_answer: str,
-        rendered_answer: str,
+        output_text: OutputText,
         citations: list[Citation],
         validation: CitationValidation,
     ) -> None:
@@ -660,15 +753,16 @@ class SQLiteStore:
                 """
                 INSERT INTO answers(
                     id, thread_id, run_id, raw_answer, rendered_answer,
-                    citations_json, validation_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    output_json, citations_json, validation_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     answer_id,
                     thread_id,
                     run_id,
                     raw_answer,
-                    rendered_answer,
+                    output_text.text,
+                    output_text.model_dump_json(),
                     json.dumps([item.model_dump(mode="json") for item in citations], ensure_ascii=False),
                     validation.model_dump_json(),
                     utc_now().isoformat(),
@@ -687,7 +781,7 @@ class SQLiteStore:
             "thread_id": row["thread_id"],
             "run_id": row["run_id"],
             "raw_answer": row["raw_answer"],
-            "rendered_answer": row["rendered_answer"],
+            "output_text": OutputText.model_validate_json(row["output_json"]),
             "citations": [Citation.model_validate(item) for item in json.loads(row["citations_json"])],
             "validation": CitationValidation.model_validate_json(row["validation_json"]),
         }
@@ -708,7 +802,11 @@ class SQLiteStore:
             if row["type"] == "user_message":
                 history.append({"role": "user", "content": payload.get("message", "")})
             else:
-                history.append({"role": "assistant", "content": payload.get("answer", "")})
+                content = payload.get("content") or []
+                output_text = content[0] if content else {}
+                history.append(
+                    {"role": "assistant", "content": output_text.get("text", "")}
+                )
         return history
 
     def list_events(

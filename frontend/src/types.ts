@@ -42,6 +42,23 @@ export interface Citation {
   source_type: string
   locator_label?: string | null
   open_url?: string | null
+  source_ids?: string[]
+  start_index: number
+  end_index: number
+}
+
+export interface UrlCitationAnnotation {
+  type: 'url_citation'
+  start_index: number
+  end_index: number
+  url: string
+  title: string
+}
+
+export interface OutputText {
+  type: 'output_text'
+  text: string
+  annotations: UrlCitationAnnotation[]
 }
 
 export interface Evidence {
@@ -62,7 +79,7 @@ export interface CitationDetail extends Citation {
 
 export interface CompletedAnswer {
   answer_id: string
-  answer: string
+  content: OutputText[]
   citations: Citation[]
   validation?: { valid?: boolean; warnings?: string[] }
   usage?: Record<string, number>

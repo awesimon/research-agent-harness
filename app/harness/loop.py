@@ -8,7 +8,13 @@ from typing import Any
 from uuid import uuid4
 
 from app.db import SQLiteStore
-from app.harness.citations import CitationCompiler
+from app.harness.citations import (
+    CitationCompiler,
+    CitationSource,
+    CitationStreamFilter,
+    citable_tool_result,
+    citation_marker,
+)
 from app.harness.context import ContextCompiler
 from app.harness.llm import LLMClient
 from app.harness.routing import RetrievalMode, RetrievalRouter
@@ -79,6 +85,8 @@ class AgentHarness:
         prior_history = self.store.conversation_history(thread_id)
         usage = {"input_tokens": 0, "output_tokens": 0}
         tool_call_count = 0
+        tool_invocation_count = 0
+        citation_sources: dict[str, CitationSource] = {}
         retrieval_rounds = 0
         seen_tool_calls: set[str] = set()
         force_finalize = False
@@ -158,11 +166,10 @@ class AgentHarness:
                 last_turn = turn
                 finalizing = force_finalize or turn == self.max_turns
                 if finalizing and not finalization_prompt_added:
-                    evidence = self.store.get_run_evidence(thread_id, run_id)
                     messages.append(
                         ChatMessage(
                             role="user",
-                            content=self._finalization_instruction(evidence),
+                            content=self._finalization_instruction(citation_sources),
                         )
                     )
                     finalization_prompt_added = True
@@ -264,6 +271,12 @@ class AgentHarness:
                     ):
                         retrieval_rounds += 1
                     for call, result in zip(response.tool_calls, results, strict=True):
+                        model_content, new_sources = citable_tool_result(
+                            result,
+                            tool_invocation_index=tool_invocation_count,
+                        )
+                        tool_invocation_count += 1
+                        citation_sources.update(new_sources)
                         for item in result.evidence:
                             self.store.save_evidence(thread_id, run_id, item)
                         messages.append(
@@ -271,7 +284,7 @@ class AgentHarness:
                                 role="tool",
                                 name=call.name,
                                 tool_call_id=call.id,
-                                content=result.content[:30_000],
+                                content=model_content[:30_000],
                             )
                         )
                         event_type = "skill_loaded" if call.name == "load_skill" and not result.is_error else "tool_result"
@@ -284,6 +297,7 @@ class AgentHarness:
                                 "tool": call.name,
                                 "is_error": result.is_error,
                                 "evidence_ids": [item.id for item in result.evidence],
+                                "citation_source_ids": list(new_sources),
                                 "metadata": result.metadata,
                                 "turn": turn,
                                 "content": result.content[:30_000],
@@ -345,7 +359,7 @@ class AgentHarness:
                         "the call was skipped."
                     )
                 if not answer_text:
-                    answer_text = self._fallback_answer(evidence)
+                    answer_text = self._fallback_answer(citation_sources)
                     fallback_warnings.append(
                         "The model returned no final text; an evidence-based fallback was generated."
                     )
@@ -361,6 +375,7 @@ class AgentHarness:
                     run_id=run_id,
                     answer_text=answer_text,
                     evidence=evidence,
+                    citation_sources=citation_sources,
                     user_id=user_id,
                     require_sources=require_sources
                     and (bool(evidence) or decision.retrieval_required),
@@ -375,8 +390,9 @@ class AgentHarness:
                 answer_id=answer_id,
                 thread_id=thread_id,
                 run_id=run_id,
-                answer_text=self._fallback_answer(evidence),
+                answer_text=self._fallback_answer(citation_sources),
                 evidence=evidence,
+                citation_sources=citation_sources,
                 user_id=user_id,
                 require_sources=require_sources
                 and (bool(evidence) or decision.retrieval_required),
@@ -420,22 +436,30 @@ class AgentHarness:
         pending_type: str | None = None
         pending_text = ""
         last_flush_at = time.monotonic()
+        citation_filter = CitationStreamFilter()
 
         async def flush_delta() -> None:
-            nonlocal pending_type, pending_text, last_flush_at, emitted_delta
+            nonlocal pending_type, pending_text, last_flush_at
+            nonlocal emitted_delta
             if pending_type is None or not pending_text:
                 return
-            emitted_delta = True
+            public_text = (
+                citation_filter.feed(pending_text)
+                if pending_type == "text_delta"
+                else pending_text
+            )
             event_type = (
                 "reasoning_delta" if pending_type == "reasoning_delta" else "assistant_delta"
             )
-            await self._emit(
-                thread_id,
-                run_id,
-                event_type,
-                {"message_id": message_id, "turn": turn, "delta": pending_text},
-                on_event,
-            )
+            if public_text:
+                emitted_delta = True
+                await self._emit(
+                    thread_id,
+                    run_id,
+                    event_type,
+                    {"message_id": message_id, "turn": turn, "delta": public_text},
+                    on_event,
+                )
             pending_type = None
             pending_text = ""
             last_flush_at = time.monotonic()
@@ -460,6 +484,16 @@ class AgentHarness:
                 if len(pending_text) >= 96 or time.monotonic() - last_flush_at >= 0.06:
                     await flush_delta()
             await flush_delta()
+            trailing_text = citation_filter.finish()
+            if trailing_text:
+                emitted_delta = True
+                await self._emit(
+                    thread_id,
+                    run_id,
+                    "assistant_delta",
+                    {"message_id": message_id, "turn": turn, "delta": trailing_text},
+                    on_event,
+                )
         except Exception:
             if emitted_delta:
                 raise
@@ -502,6 +536,7 @@ class AgentHarness:
         run_id: str,
         answer_text: str,
         evidence: dict[str, Evidence],
+        citation_sources: dict[str, CitationSource],
         user_id: str,
         require_sources: bool,
         extra_warnings: list[str],
@@ -509,7 +544,7 @@ class AgentHarness:
         turns: int,
         on_event: EventCallback | None,
     ) -> ChatResponse:
-        compiled = self.citation_compiler.compile(answer_text, evidence)
+        compiled = self.citation_compiler.compile(answer_text, citation_sources)
         if require_sources and not evidence:
             compiled.validation.valid = False
             compiled.validation.warnings.append(
@@ -531,7 +566,7 @@ class AgentHarness:
             thread_id=thread_id,
             run_id=run_id,
             raw_answer=answer_text,
-            rendered_answer=compiled.rendered_answer,
+            output_text=compiled.output_text,
             citations=compiled.citations,
             validation=compiled.validation,
         )
@@ -541,7 +576,7 @@ class AgentHarness:
             session_id=thread_id,
             user_id=user_id,
             run_id=run_id,
-            answer=compiled.rendered_answer,
+            content=[compiled.output_text],
             citations=compiled.citations,
             validation=compiled.validation,
             usage=usage,
@@ -553,7 +588,10 @@ class AgentHarness:
             "answer_completed",
             {
                 "answer_id": answer_id,
-                "answer": compiled.rendered_answer,
+                "content": [compiled.output_text.model_dump(mode="json")],
+                "citations": [
+                    citation.model_dump(mode="json") for citation in compiled.citations
+                ],
                 "citation_count": len(compiled.citations),
                 "turn": turns,
             },
@@ -682,15 +720,16 @@ class AgentHarness:
         ]
 
     @staticmethod
-    def _finalization_instruction(evidence: dict[str, Evidence]) -> str:
-        if evidence:
-            evidence_ids = ", ".join(evidence)
+    def _finalization_instruction(sources: dict[str, CitationSource]) -> str:
+        if sources:
+            source_ids = ", ".join(sources)
             return (
                 "This is the final turn for this run. Do not call any more tools. "
                 "Answer now using only the evidence already retrieved. Give the best useful "
                 "partial answer if the research is incomplete, state important limitations, "
-                "and cite factual claims with the exact available evidence IDs: "
-                f"{evidence_ids}. Use [[cite:ev_id]] syntax."
+                "and cite factual claims with the exact available source reference IDs: "
+                f"{source_ids}. Use only the Citation Marker syntax defined in the system "
+                "instructions."
             )
         return (
             "This is the final turn for this run. Do not call any more tools. "
@@ -699,8 +738,8 @@ class AgentHarness:
         )
 
     @staticmethod
-    def _fallback_answer(evidence: dict[str, Evidence]) -> str:
-        if not evidence:
+    def _fallback_answer(sources: dict[str, CitationSource]) -> str:
+        if not sources:
             return (
                 "在本次执行预算内没有取得足够的可引用证据，因此暂时无法给出可靠的"
                 "来源化结论。可以缩小问题范围、指定数据源，或提高执行预算后重试。"
@@ -711,13 +750,20 @@ class AgentHarness:
             "以下列出本轮取得的来源记录：",
         ]
         ordered = sorted(
-            evidence.values(),
-            key=lambda item: (item.source_type, item.published_at or "9999", item.title),
+            sources.values(),
+            key=lambda source: (
+                source.evidence.source_type,
+                source.evidence.published_at or "9999",
+                source.evidence.title,
+            ),
         )
-        for item in ordered[:8]:
+        for source_item in ordered[:8]:
+            item = source_item.evidence
             source = item.source_type.upper()
             date = f"（{item.published_at}）" if item.published_at else ""
-            lines.append(f"- [{source}] {item.title}{date} [[cite:{item.id}]]")
+            lines.append(
+                f"- [{source}] {item.title}{date} {citation_marker(source_item.source_id)}"
+            )
         lines.append("这些是阶段性结果；可缩小问题范围或指定数据源后继续。")
         return "\n".join(lines)
 

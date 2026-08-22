@@ -16,7 +16,7 @@ const strings = (value: unknown): string[] => Array.isArray(value) ? value.map(S
 function answerFrom(payload: Record<string, unknown>): CompletedAnswer {
   return {
     answer_id: text(payload.answer_id),
-    answer: text(payload.answer),
+    content: Array.isArray(payload.content) ? payload.content as CompletedAnswer['content'] : [],
     citations: Array.isArray(payload.citations) ? payload.citations as CompletedAnswer['citations'] : [],
     validation: record(payload.validation) as CompletedAnswer['validation'],
     usage: record(payload.usage) as Record<string, number>,
@@ -166,11 +166,11 @@ function foldTrajectory(draft: Projection, event: HarnessEvent): void {
       node = {
         key: trajectoryKey('assistant', event, 'final'),
         kind: 'assistant', runId: event.run_id, turn: number(payload.turns),
-        createdAt: event.created_at, text: answer.answer, streaming: false,
+        createdAt: event.created_at, text: answer.content[0]?.text ?? '', streaming: false,
       }
       draft.trajectory.push(node)
     }
-    node.text = answer.answer
+    node.text = answer.content[0]?.text ?? ''
     node.answer = answer
     node.streaming = false
   }

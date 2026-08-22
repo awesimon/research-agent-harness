@@ -5379,7 +5379,7 @@ window.__ModuleLoader__.load({
 		//#endregion
 		//#region lib/types/client/chat/ChatNodeSeat.js
 		/** Subscribe and dispatch one stable Context key without observing sibling Nodes. */
-		const ChatNodeSeat = (0, react.memo)(function ChatNodeSeat({ nodeKey, selectedCallId, cwd, openFile, inspectCall, forkAt, renderMessageImages, fileMentions, useSession, renderSlot, t }) {
+		const ChatNodeSeat = (0, react.memo)(function ChatNodeSeat({ nodeKey, selectedCallId, cwd, openFile, inspectCall, forkAt, renderMessageImages, fileMentions, renderCitation, useSession, renderSlot, t }) {
 			const node = useSession((snapshot) => snapshot.chat.nodes.get(nodeKey));
 			const routedNode = node;
 			const owner = (0, react.useMemo)(() => node === void 0 ? null : {
@@ -5389,7 +5389,8 @@ window.__ModuleLoader__.load({
 				inspectCall,
 				forkAt,
 				renderMessageImages,
-				fileMentions
+				fileMentions,
+				renderCitation
 			}, [
 				node,
 				selectedCallId,
@@ -5398,7 +5399,8 @@ window.__ModuleLoader__.load({
 				inspectCall,
 				forkAt,
 				renderMessageImages,
-				fileMentions
+				fileMentions,
+				renderCitation
 			]);
 			if (routedNode === void 0 || owner === null) return null;
 			const routedOwner = {
@@ -5520,7 +5522,7 @@ window.__ModuleLoader__.load({
 		* The chat view slot entry: pure component over the composed props; each
 		* ordered business Node crosses the keyed renderer seat.
 		*/
-		function ChatView({ useSession, useSessions, useStore, renderSlot, sessionId, openFile, loadOlder, loadImage, inspectCall, chatScroll, forkAt, fileMentions, t }) {
+		function ChatView({ useSession, useSessions, useStore, renderSlot, sessionId, openFile, loadOlder, loadImage, inspectCall, chatScroll, forkAt, fileMentions, renderCitation, t }) {
 			const order = useSession((s) => s.chat.order);
 			const nodeStore = useSession((s) => s.chat.nodes);
 			const timeline = useSession((s) => s.chat.timeline);
@@ -5760,6 +5762,7 @@ window.__ModuleLoader__.load({
 								forkAt,
 								renderMessageImages,
 								fileMentions,
+								renderCitation,
 								renderSlot,
 								t
 							}, nodeKey)),
@@ -9360,7 +9363,7 @@ window.__ModuleLoader__.load({
 		//#endregion
 		//#region lib/types/client/chat/AssistantMarkdown.js
 		/** Reasoning block as the Think variant summary row (figma 39:28304). */
-		const AssistantMarkdown = (0, react.memo)(function AssistantMarkdown({ blocks, streaming, interrupted, renderMessageImages, mentions, t }) {
+		const AssistantMarkdown = (0, react.memo)(function AssistantMarkdown({ blocks, streaming, interrupted, renderMessageImages, mentions, renderCitation, t }) {
 			const codeLabels = (0, react.useMemo)(() => ({
 				copyLabel: t("copy"),
 				copiedLabel: t("copied")
@@ -9377,7 +9380,9 @@ window.__ModuleLoader__.load({
 							text: block.text,
 							streaming,
 							codeLabels,
-							fileMentions: mentions
+							fileMentions: mentions,
+							annotations: block.annotations,
+							renderCitation
 						}, i));
 						break;
 					case "reasoning":
@@ -9425,7 +9430,7 @@ window.__ModuleLoader__.load({
 		//#endregion
 		//#region lib/types/client/chat/AssistantNodeView.js
 		/** Streaming, settled, and interrupted Assistant states share one keyed renderer instance. */
-		const AssistantNodeView = (0, react.memo)(function AssistantNodeView({ node, useTurnData, openFile, renderMessageImages, fileMentions, t }) {
+		const AssistantNodeView = (0, react.memo)(function AssistantNodeView({ node, useTurnData, openFile, renderMessageImages, fileMentions, renderCitation, t }) {
 			const data = node.data;
 			const turn = node.location.kind === "turn" || node.location.kind === "step" ? node.location.turn : void 0;
 			const tail = useTurnData("turn-tail");
@@ -9450,6 +9455,7 @@ window.__ModuleLoader__.load({
 				interrupted: data.status === "interrupted",
 				renderMessageImages,
 				mentions,
+				renderCitation,
 				t
 			});
 		});
@@ -9800,6 +9806,7 @@ window.__ModuleLoader__.load({
 			const workspaces = ctx.workspaces;
 			const layout = ctx.layout;
 			const slots = ctx.slots;
+			const renderCitation = (props) => ctx.get("chatCitationPresentation")?.render(props);
 			registerConversationNodes(ctx);
 			registerChatNodeRenderers(ctx);
 			ctx.effect(() => ctx.locale.register(NS, {
@@ -10083,6 +10090,7 @@ window.__ModuleLoader__.load({
 							layout.openDetails();
 						},
 						fileMentions: (owner) => ctx.get("chatFileMentions")?.forClosing(owner),
+						renderCitation,
 						openFile: (path) => {
 							const cwd = sessions.list.getSnapshot().byId[sessionId]?.cwd;
 							return workspaces.openPath((0, _deepseek_ai_dsh_client_runtime_client.resolveWorkspacePath)(cwd, path));

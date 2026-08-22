@@ -52,7 +52,13 @@ def test_health_tool_catalog_and_chat_endpoint(tmp_path: Path) -> None:
             json={"message": "hello", "require_sources": False},
         )
         assert response.status_code == 200
-        assert response.json()["answer"] == "A direct unsourced answer."
+        assert response.json()["content"] == [
+            {
+                "type": "output_text",
+                "text": "A direct unsourced answer.",
+                "annotations": [],
+            }
+        ]
 
 
 def test_durable_run_session_history_and_user_ownership(tmp_path: Path) -> None:

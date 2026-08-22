@@ -6888,7 +6888,8 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			switch (block.type) {
 				case "text": return {
 					kind: "text",
-					text: block.text
+					text: block.text,
+					...block.annotations === void 0 ? {} : { annotations: block.annotations }
 				};
 				case "reasoning": return {
 					kind: "reasoning",

@@ -30,6 +30,20 @@ class StreamingLLM:
         raise AssertionError("The non-streaming fallback should not run")
 
 
+class StreamingCitationMarkerLLM:
+    async def stream(self, messages, tools):
+        answer = "A sourced claim.\ue200cite\ue202turn0block0\ue201"
+        yield LLMStreamChunk(type="text_delta", text="A sourced claim.\ue200ci")
+        yield LLMStreamChunk(type="text_delta", text="te\ue202turn0block0\ue201")
+        yield LLMStreamChunk(
+            type="final",
+            response=LLMResponse(content=answer, stop_reason="end_turn"),
+        )
+
+    async def complete(self, messages, tools):
+        raise AssertionError("The non-streaming fallback should not run")
+
+
 def make_harness(tmp_path: Path, store: SQLiteStore) -> AgentHarness:
     return AgentHarness(
         llm=StreamingLLM(),
@@ -53,7 +67,7 @@ def test_stream_chunks_are_durable_and_replayable(tmp_path: Path) -> None:
         )
     )
 
-    assert result.answer == "A stable streamed answer."
+    assert result.content[0].text == "A stable streamed answer."
     events = store.list_events("session-stream", user_id="user-a")
     assert [event["seq"] for event in events] == sorted(event["seq"] for event in events)
     assert "reasoning_delta" in [event["type"] for event in events]
@@ -67,6 +81,37 @@ def test_stream_chunks_are_durable_and_replayable(tmp_path: Path) -> None:
     )
     assert replay
     assert all(event["seq"] > cursor for event in replay)
+    store.close()
+
+
+def test_private_citation_markers_never_reach_stream_deltas(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "citation-stream.db")
+    harness = AgentHarness(
+        llm=StreamingCitationMarkerLLM(),
+        tools=ToolRegistry(),
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+        max_turns=3,
+    )
+
+    result = asyncio.run(
+        harness.run(
+            "Give a direct answer.",
+            thread_id="session-citation-stream",
+            user_id="user-a",
+            require_sources=False,
+        )
+    )
+
+    deltas = [
+        event["payload"]["delta"]
+        for event in store.list_events("session-citation-stream", user_id="user-a")
+        if event["type"] == "assistant_delta"
+    ]
+    assert "".join(deltas) == "A sourced claim."
+    assert result.content[0].text == "A sourced claim."
+    assert result.content[0].annotations == []
+    assert all("\ue200" not in delta and "turn0block0" not in delta for delta in deltas)
     store.close()
 
 

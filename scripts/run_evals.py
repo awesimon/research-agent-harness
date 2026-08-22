@@ -100,7 +100,9 @@ async def evaluate_case(
         "tool_calls": tools,
         "citation_count": len(citations),
         "validation_warnings": warnings,
-        "answer_preview": (terminal.get("answer", "") if terminal else "")[:300],
+        "answer_preview": (
+            ((terminal.get("content") or [{}])[0].get("text", "")) if terminal else ""
+        )[:300],
     }
 
 

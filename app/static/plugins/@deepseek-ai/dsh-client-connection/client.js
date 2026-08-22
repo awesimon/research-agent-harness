@@ -10139,8 +10139,8 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 		function runPreferences() {
 			try {
 				return {
-					runMode: globalThis.localStorage?.getItem(RUN_MODE_STORAGE_KEY) === "research" ? "research" : "standard",
-					thinkingMode: globalThis.localStorage?.getItem(THINKING_MODE_STORAGE_KEY) === "true"
+					runMode: globalThis.localStorage.getItem(RUN_MODE_STORAGE_KEY) === "research" ? "research" : "standard",
+					thinkingMode: globalThis.localStorage.getItem(THINKING_MODE_STORAGE_KEY) === "true"
 				};
 			} catch {
 				return {
@@ -10159,36 +10159,21 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 		function sessionEvent(value) {
 			return value;
 		}
-		function citationRegistry() {
-			const host = globalThis;
-			host.__RAG_CITATION_REGISTRY__ ??= /* @__PURE__ */ new Map();
-			return host.__RAG_CITATION_REGISTRY__;
-		}
-		function decorateCitationMarkers(answer, answerId) {
-			if (answerId === "") return answer;
-			return answer.replace(/\{\{cite:(cit_\d+)\}\}/g, `{{cite:${answerId}:$1}}`);
-		}
-		function registerCitations(data) {
-			const answerId = asString(data.answer_id);
-			if (answerId === "" || !Array.isArray(data.citations)) return;
-			const registry = citationRegistry();
-			for (const raw of data.citations) {
-				const row = asRecord(raw);
-				const id = asString(row.id);
-				if (id === "") continue;
-				registry.set(`${answerId}:${id}`, {
-					id,
-					display_index: asNumber(row.display_index, 0),
-					claim: asString(row.claim),
-					support_summary: asString(row.support_summary),
-					verification_status: asString(row.verification_status),
-					source_title: asString(row.source_title),
-					source_type: asString(row.source_type),
-					locator_label: typeof row.locator_label === "string" ? row.locator_label : null,
-					open_url: typeof row.open_url === "string" ? row.open_url : null
-				});
-			}
-			globalThis.dispatchEvent(new CustomEvent("rag:citations"));
+		function projectOutputText(data) {
+			const output = asRecord((Array.isArray(data.content) ? data.content : []).find((item) => asString(asRecord(item).type) === "output_text"));
+			const text = asString(output.text);
+			const annotations = (Array.isArray(output.annotations) ? output.annotations : []).map(asRecord).filter((row) => asString(row.type) === "url_citation").map((row) => ({
+				type: "url_citation",
+				start_index: Math.max(0, asNumber(row.start_index, 0)),
+				end_index: Math.max(0, asNumber(row.end_index, 0)),
+				url: asString(row.url),
+				title: asString(row.title)
+			})).filter((annotation) => annotation.url !== "" && annotation.end_index >= annotation.start_index);
+			return {
+				type: "text",
+				text,
+				...annotations.length === 0 ? {} : { annotations }
+			};
 		}
 		/**
 		* The Python service keeps its current resource REST API.  This carrier owns
@@ -10206,9 +10191,9 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			}
 			userId() {
 				try {
-					const stored = globalThis.localStorage?.getItem("rag-harness-user");
+					const stored = globalThis.localStorage.getItem("rag-harness-user");
 					if (stored !== null && stored !== "") return stored;
-					globalThis.localStorage?.setItem("rag-harness-user", "anonymous");
+					globalThis.localStorage.setItem("rag-harness-user", "anonymous");
 				} catch {}
 				return "anonymous";
 			}
@@ -10464,7 +10449,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							hasDocument: false,
 							namespaces: []
 						});
-						default: return this.unavailable(String(method));
+						default: return this.unavailable(method);
 					}
 				} catch (error) {
 					return {
@@ -10691,6 +10676,8 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 						});
 						break;
 					case "llm_message": {
+						const toolCalls = Array.isArray(data.tool_calls) ? data.tool_calls : [];
+						if (toolCalls.length === 0) break;
 						const content = [
 							...asString(data.reasoning) === "" ? [] : [{
 								type: "reasoning",
@@ -10700,7 +10687,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 								type: "text",
 								text: asString(data.content)
 							}],
-							...Array.isArray(data.tool_calls) ? data.tool_calls.map((item) => {
+							...toolCalls.map((item) => {
 								const call = asRecord(item);
 								return {
 									type: "tool-call",
@@ -10708,7 +10695,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 									name: asString(call.name),
 									arguments: JSON.stringify(asRecord(call.arguments))
 								};
-							}) : []
+							})
 						];
 						primary = sessionEvent({
 							type: "assistant/message",
@@ -10745,8 +10732,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 						});
 						break;
 					}
-					case "answer_completed": {
-						const answerId = asString(data.answer_id);
+					case "answer_completed":
 						primary = sessionEvent({
 							type: "assistant/message",
 							seq,
@@ -10755,12 +10741,9 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 								turn,
 								step,
 								message: {
-									id: answerId || `answer-${event.id}`,
+									id: asString(data.answer_id) || `answer-${event.id}`,
 									role: "assistant",
-									content: [{
-										type: "text",
-										text: decorateCitationMarkers(asString(data.answer), answerId)
-									}],
+									content: [projectOutputText(data)],
 									source: {
 										kind: "model",
 										provider: "python-harness",
@@ -10771,7 +10754,6 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							surfaceOp: "append"
 						});
 						break;
-					}
 					case "tool_call":
 						primary = sessionEvent({
 							type: "tool/call",
@@ -10828,7 +10810,6 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 					case "run_completed":
 					case "run_cancelled":
 					case "run_failed":
-						if (event.type === "run_completed") registerCitations(data);
 						primary = sessionEvent({
 							type: "turn/end",
 							seq,

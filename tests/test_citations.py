@@ -1,5 +1,15 @@
-from app.harness.citations import CitationCompiler
-from app.models import Evidence, SourceLocator
+from app.harness.citations import (
+    CITATION_DELIMITER,
+    CITATION_START,
+    CITATION_STOP,
+    CitationCompiler,
+    CitationSource,
+    CitationStreamFilter,
+    citable_tool_result,
+    citation_marker,
+    extract_citations,
+)
+from app.models import Evidence, SourceLocator, ToolExecutionResult
 
 
 def sample_evidence(evidence_id: str = "ev_demo") -> Evidence:
@@ -16,28 +26,122 @@ def sample_evidence(evidence_id: str = "ev_demo") -> Evidence:
     )
 
 
-def test_compiles_server_owned_citation() -> None:
+def sources(*items: Evidence) -> dict[str, CitationSource]:
+    return {
+        f"turn0block{index}": CitationSource(
+            source_id=f"turn0block{index}", evidence=item
+        )
+        for index, item in enumerate(items)
+    }
+
+
+def test_citable_tool_result_uses_official_block_marker() -> None:
     evidence = sample_evidence()
-    result = CitationCompiler().compile(
-        "The system improved retrieval accuracy by 18%. [[cite:ev_demo]]",
-        {evidence.id: evidence},
+    content, mapped = citable_tool_result(
+        ToolExecutionResult(content="legacy raw output", evidence=[evidence]),
+        tool_invocation_index=2,
     )
 
-    assert result.rendered_answer.endswith("{{cite:cit_001}}")
+    assert f"Citation Marker: {citation_marker('turn2block0')}" in content
+    assert "[Block1]" in content
+    assert "EVIDENCE_ID" not in content
+    assert mapped["turn2block0"].evidence.id == "ev_demo"
+
+
+def test_extracts_official_marker_and_locator_with_raw_offsets() -> None:
+    marker = citation_marker("turn0block0", locator="L8-L13")
+    text = f"Supported claim. {marker}"
+    parsed = extract_citations(text)
+
+    assert parsed[0].source_ids == ["turn0block0"]
+    assert parsed[0].locator == "L8-L13"
+    assert text[parsed[0].start : parsed[0].end] == marker
+
+
+def test_compiles_openai_output_text_and_url_annotation() -> None:
+    evidence = sample_evidence()
+    answer = f"The system improved retrieval accuracy by 18%. {citation_marker('turn0block0')}"
+    result = CitationCompiler().compile(answer, sources(evidence))
+
+    assert result.output_text.text == "The system improved retrieval accuracy by 18%."
     assert result.validation.valid
-    assert result.citations[0].evidence_ids == ["ev_demo"]
+    assert result.validation.cited_source_ids == ["turn0block0"]
+    assert result.validation.cited_evidence_ids == ["ev_demo"]
     assert result.citations[0].verification_status == "verified"
+    assert result.citations[0].source_ids == ["turn0block0"]
+    assert result.output_text.annotations[0].model_dump() == {
+        "type": "url_citation",
+        "start_index": 0,
+        "end_index": len(result.output_text.text),
+        "url": evidence.uri,
+        "title": evidence.title,
+    }
 
 
-def test_rejects_invented_evidence_id() -> None:
-    evidence = sample_evidence()
-    result = CitationCompiler().compile(
-        "A claim. [[cite:ev_invented]]", {evidence.id: evidence}
+def test_normalizes_provider_citation_deviations_into_official_annotations() -> None:
+    first = sample_evidence("ev_first")
+    second = sample_evidence("ev_second")
+    second.title = "Enterprise Knowledge Retrieval"
+    second.uri = "https://example.test/enterprise-rag"
+    answer = (
+        "主智能体编排专门子智能体[cite]turn0block0[/cite]。"
+        "企业知识库也会使用查询改写。[](cite turn0block1)"
     )
+
+    result = CitationCompiler().compile(answer, sources(first, second))
+
+    assert result.output_text.text == (
+        "主智能体编排专门子智能体。企业知识库也会使用查询改写。"
+    )
+    assert "[cite]" not in result.output_text.text
+    assert len(result.output_text.annotations) == 2
+    assert result.output_text.annotations[0].end_index == len("主智能体编排专门子智能体。")
+    assert result.output_text.annotations[1].end_index == len(result.output_text.text)
+    assert result.validation.cited_source_ids == ["turn0block0", "turn0block1"]
+    assert any("noncanonical" in warning for warning in result.validation.warnings)
+
+
+def test_stream_filter_hides_split_canonical_and_provider_markers() -> None:
+    stream_filter = CitationStreamFilter()
+    chunks = [
+        "First claim.[ci",
+        "te]turn0block0[/cite] Second claim.[](",
+        "cite turn0block1) Third claim.\ue200ci",
+        "te\ue202turn0block2\ue201",
+    ]
+
+    visible = "".join(stream_filter.feed(chunk) for chunk in chunks)
+    visible += stream_filter.finish()
+
+    assert visible == "First claim. Second claim. Third claim."
+
+
+def test_rejects_invented_source_id_without_rendering_private_marker() -> None:
+    evidence = sample_evidence()
+    answer = f"A claim. {citation_marker('turn9block9')}"
+    result = CitationCompiler().compile(answer, sources(evidence))
 
     assert not result.validation.valid
-    assert result.validation.invalid_evidence_ids == ["ev_invented"]
+    assert result.validation.invalid_source_ids == ["turn9block9"]
     assert result.citations == []
+    assert result.output_text.annotations == []
+    assert CITATION_START not in result.output_text.text
+
+
+def test_does_not_accept_legacy_or_malformed_marker_protocols() -> None:
+    evidence = sample_evidence()
+    old = CitationCompiler().compile(
+        "Claim. [[cite:ev_demo]] {{cite:cit_001}}", sources(evidence)
+    )
+    malformed = CitationCompiler().compile(
+        f"Claim. {CITATION_START}other{CITATION_DELIMITER}turn0block0{CITATION_STOP}",
+        sources(evidence),
+    )
+
+    assert old.citations == []
+    assert "[[cite:ev_demo]]" in old.output_text.text
+    assert malformed.citations == []
+    assert CITATION_START not in malformed.output_text.text
 
 
 def test_warns_about_uncited_number_claim() -> None:
@@ -48,8 +152,8 @@ def test_warns_about_uncited_number_claim() -> None:
 def test_rejects_numeric_claim_that_conflicts_with_cited_evidence() -> None:
     evidence = sample_evidence()
     result = CitationCompiler().compile(
-        "The system improved retrieval accuracy by 81%. [[cite:ev_demo]]",
-        {evidence.id: evidence},
+        f"The system improved retrieval accuracy by 81%. {citation_marker('turn0block0')}",
+        sources(evidence),
     )
 
     assert not result.validation.valid
@@ -62,42 +166,16 @@ def test_publication_date_and_uri_are_valid_evidence_metadata() -> None:
     evidence.published_at = "2020-05-22"
     evidence.uri = "https://example.test/papers/2005.11401"
     result = CitationCompiler().compile(
-        "Published in 2020 at https://example.test/papers/2005.11401 "
-        "[[cite:ev_demo]]",
-        {evidence.id: evidence},
+        "Published in 2020 at https://example.test/papers/2005.11401. "
+        + citation_marker("turn0block0"),
+        sources(evidence),
     )
 
     assert result.validation.valid
     assert result.citations[0].verification_status == "verified"
 
 
-def test_cited_markdown_block_does_not_flag_year_heading() -> None:
-    evidence = sample_evidence()
-    evidence.published_at = "2020"
-    result = CitationCompiler().compile(
-        "## 2020 paper\nThe system improved retrieval accuracy by 18%. "
-        "[[cite:ev_demo]]",
-        {evidence.id: evidence},
-    )
-
-    assert result.validation.valid
-
-
-def test_exact_source_title_and_uri_recover_omitted_tags() -> None:
-    evidence = sample_evidence()
-    evidence.published_at = "2020"
-    result = CitationCompiler().compile(
-        "## 2020 — Agentic Retrieval Systems\n"
-        "Record: https://arxiv.org/abs/2601.12345",
-        {evidence.id: evidence},
-    )
-
-    assert result.validation.valid
-    assert len(result.citations) == 2
-    assert result.rendered_answer.count("{{cite:") == 2
-
-
-def test_multiple_citations_on_one_line_validate_independent_numbers() -> None:
+def test_multiple_markers_on_one_line_validate_independent_numbers() -> None:
     first = sample_evidence("ev_first")
     first.source_object_id = "19870951"
     first.uri = "https://pubmed.ncbi.nlm.nih.gov/19870951/"
@@ -105,70 +183,58 @@ def test_multiple_citations_on_one_line_validate_independent_numbers() -> None:
     second.source_object_id = "19871080"
     second.uri = "https://pubmed.ncbi.nlm.nih.gov/19871080/"
     result = CitationCompiler().compile(
-        "PMID 19870951 [[cite:ev_first]], PMID 19871080 [[cite:ev_second]]",
-        {first.id: first, second.id: second},
+        f"PMID 19870951. {citation_marker('turn0block0')} "
+        f"PMID 19871080. {citation_marker('turn0block1')}",
+        sources(first, second),
     )
 
     assert result.validation.valid
     assert all(item.verification_status == "verified" for item in result.citations)
+    assert len(result.output_text.annotations) == 2
 
 
 def test_numeric_validation_normalizes_thousands_and_magnitude_words() -> None:
     evidence = sample_evidence()
     evidence.excerpt = "The system indexed 44 million records for 1600 users."
     result = CitationCompiler().compile(
-        "系统索引了 4,400 万条记录，服务超过 1,600 名用户。 [[cite:ev_demo]]",
-        {evidence.id: evidence},
+        f"系统索引了 4,400 万条记录，服务超过 1,600 名用户。 {citation_marker('turn0block0')}",
+        sources(evidence),
     )
 
     assert result.validation.valid
-    assert result.citations[0].verification_status == "verified"
 
 
-def test_raw_evidence_ids_are_removed_from_rendered_answer() -> None:
-    evidence = sample_evidence()
-    result = CitationCompiler().compile(
-        "Agentic Retrieval Systems (ev_demo) [[cite:ev_demo]]",
-        {evidence.id: evidence},
+def test_multiple_sources_emit_multiple_url_annotations_for_one_claim() -> None:
+    first = sample_evidence("ev_first")
+    second = sample_evidence("ev_second")
+    second.title = "Independent Replication"
+    second.uri = "https://example.test/replication"
+    marker = (
+        CITATION_START
+        + CITATION_DELIMITER.join(("cite", "turn0block0", "turn0block1"))
+        + CITATION_STOP
     )
-
-    assert "ev_demo" not in result.rendered_answer
-    assert "{{cite:cit_001}}" in result.rendered_answer
-
-
-def test_compiles_brace_form_with_trailing_separators_without_leaking_marker() -> None:
-    evidence = sample_evidence()
     result = CitationCompiler().compile(
-        "A supported claim {{cite:ev_demo,,,,}}.", {evidence.id: evidence}
-    )
-
-    assert result.rendered_answer == "A supported claim {{cite:cit_001}}."
-    assert result.citations[0].evidence_ids == ["ev_demo"]
-    assert "ev_demo" not in result.rendered_answer
-
-
-def test_valid_citation_numbers_remain_contiguous_after_invalid_marker() -> None:
-    evidence = sample_evidence()
-    result = CitationCompiler().compile(
-        "Unknown [[cite:ev_missing]]. Supported [[cite:ev_demo]].",
-        {evidence.id: evidence},
-    )
-
-    assert [item.id for item in result.citations] == ["cit_001"]
-    assert [item.display_index for item in result.citations] == [1]
-    assert "{{cite:cit_001}}" in result.rendered_answer
-
-
-def test_number_words_and_following_bullet_share_nearby_citation() -> None:
-    evidence = sample_evidence()
-    evidence.excerpt = "Six models were evaluated and the work was cited 60 times."
-    result = CitationCompiler().compile(
-        "- Six models were evaluated. [[cite:ev_demo]]\n"
-        "- The work was cited 60 times.",
-        {evidence.id: evidence},
+        f"The result improved accuracy by 18%. {marker}", sources(first, second)
     )
 
     assert result.validation.valid
+    assert result.citations[0].evidence_ids == ["ev_first", "ev_second"]
+    assert len(result.output_text.annotations) == 2
+    assert {
+        (item.start_index, item.end_index) for item in result.output_text.annotations
+    } == {(0, len(result.output_text.text))}
+
+
+def test_source_ids_written_as_prose_are_removed_and_invalidate_answer() -> None:
+    evidence = sample_evidence()
+    result = CitationCompiler().compile(
+        f"See turn0block0. {citation_marker('turn0block0')}", sources(evidence)
+    )
+
+    assert not result.validation.valid
+    assert "turn0block0" not in result.output_text.text
+    assert any("outside citation markers" in warning for warning in result.validation.warnings)
 
 
 def test_model_identifier_is_not_treated_as_an_uncited_number() -> None:

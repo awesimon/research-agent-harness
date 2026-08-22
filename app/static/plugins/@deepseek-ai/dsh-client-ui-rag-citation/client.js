@@ -125,7 +125,8 @@ window.__ModuleLoader__.load({
 		//#endregion
 		//#region lib/types/client/index.js
 		/** Inline citation affordances for server-compiled Agentic RAG answers. */
-		const MARKER = /\{\{cite:([^}:\s]+):([^}\s]+)\}\}/g;
+		const MARKER = /\{\{cite:([^}:\s]+):(cit_\d+)\}\}/g;
+		const RAW_EVIDENCE_MARKER = /\{\{cite:(?:(?:[^}:\s]+):)?ev_[^}]*\}\}/g;
 		const RUN_MODE_STORAGE_KEY = "rag-harness-run-mode";
 		const THINKING_MODE_STORAGE_KEY = "rag-harness-thinking-mode";
 		/** Cordis plugin name. */
@@ -201,23 +202,24 @@ window.__ModuleLoader__.load({
 			}
 			const citations = registry();
 			for (const node of candidates) {
+				const content = node.data.replace(RAW_EVIDENCE_MARKER, "");
 				MARKER.lastIndex = 0;
 				let cursor = 0;
 				let match;
 				const fragment = document.createDocumentFragment();
 				let replaced = false;
-				while ((match = MARKER.exec(node.data)) !== null) {
+				while ((match = MARKER.exec(content)) !== null) {
 					const answerId = match[1] ?? "";
 					const citationId = match[2] ?? "";
 					const citation = citations.get(`${answerId}:${citationId}`);
 					if (citation === void 0) continue;
-					fragment.append(document.createTextNode(node.data.slice(cursor, match.index)));
+					fragment.append(document.createTextNode(content.slice(cursor, match.index)));
 					fragment.append(badge(document, citation));
 					cursor = match.index + match[0].length;
 					replaced = true;
 				}
-				if (!replaced) continue;
-				fragment.append(document.createTextNode(node.data.slice(cursor)));
+				if (!replaced && content === node.data) continue;
+				fragment.append(document.createTextNode(content.slice(cursor)));
 				node.replaceWith(fragment);
 			}
 		}

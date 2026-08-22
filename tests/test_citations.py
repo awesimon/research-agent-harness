@@ -136,6 +136,29 @@ def test_raw_evidence_ids_are_removed_from_rendered_answer() -> None:
     assert "{{cite:cit_001}}" in result.rendered_answer
 
 
+def test_compiles_brace_form_with_trailing_separators_without_leaking_marker() -> None:
+    evidence = sample_evidence()
+    result = CitationCompiler().compile(
+        "A supported claim {{cite:ev_demo,,,,}}.", {evidence.id: evidence}
+    )
+
+    assert result.rendered_answer == "A supported claim {{cite:cit_001}}."
+    assert result.citations[0].evidence_ids == ["ev_demo"]
+    assert "ev_demo" not in result.rendered_answer
+
+
+def test_valid_citation_numbers_remain_contiguous_after_invalid_marker() -> None:
+    evidence = sample_evidence()
+    result = CitationCompiler().compile(
+        "Unknown [[cite:ev_missing]]. Supported [[cite:ev_demo]].",
+        {evidence.id: evidence},
+    )
+
+    assert [item.id for item in result.citations] == ["cit_001"]
+    assert [item.display_index for item in result.citations] == [1]
+    assert "{{cite:cit_001}}" in result.rendered_answer
+
+
 def test_number_words_and_following_bullet_share_nearby_citation() -> None:
     evidence = sample_evidence()
     evidence.excerpt = "Six models were evaluated and the work was cited 60 times."

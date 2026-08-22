@@ -7,7 +7,13 @@ from dataclasses import dataclass
 from app.models import Citation, CitationValidation, Evidence
 
 
+# The only model-facing citation grammar. Brace-form evidence references are
+# legacy-invalid input and are normalized at the trust boundary below; they
+# are not a second public protocol.
 CITATION_PATTERN = re.compile(r"\[\[cite:([^\]]+)\]\]", re.IGNORECASE)
+LEGACY_EVIDENCE_CITATION_PATTERN = re.compile(
+    r"\{\{cite:([^}]*\bev_[a-zA-Z0-9]+[^}]*)\}\}", re.IGNORECASE
+)
 PLACEHOLDER_PATTERN = re.compile(r"\{\{cite:(cit_\d+)\}\}")
 RAW_EVIDENCE_PATTERN = re.compile(r"(?<!cite:)\bev_[a-zA-Z0-9]+\b")
 
@@ -23,6 +29,7 @@ class CitationCompiler:
     """Converts model evidence references into server-owned citation objects."""
 
     def compile(self, answer: str, evidence: dict[str, Evidence]) -> CompiledCitations:
+        answer = self._normalize_legacy_evidence_markers(answer)
         answer = self._auto_tag_exact_evidence(answer, evidence)
         citations: list[Citation] = []
         cited_ids: list[str] = []
@@ -30,7 +37,7 @@ class CitationCompiler:
         output_parts: list[str] = []
         cursor = 0
 
-        for index, match in enumerate(CITATION_PATTERN.finditer(answer), start=1):
+        for match in CITATION_PATTERN.finditer(answer):
             output_parts.append(answer[cursor : match.start()])
             requested_ids = self._parse_ids(match.group(1))
             valid_ids = [item_id for item_id in requested_ids if item_id in evidence]
@@ -39,6 +46,7 @@ class CitationCompiler:
                 cursor = match.end()
                 continue
 
+            index = len(citations) + 1
             citation_id = f"cit_{index:03d}"
             claim = self._preceding_claim(answer[: match.start()])
             items = [evidence[item_id] for item_id in valid_ids]
@@ -88,11 +96,19 @@ class CitationCompiler:
 
     @staticmethod
     def _parse_ids(raw: str) -> list[str]:
-        return list(
-            dict.fromkeys(
-                part.strip() for part in raw.split(",") if part.strip()
-            )
-        )
+        evidence_ids = re.findall(r"(?<!\w)ev_[a-zA-Z0-9]+(?!\w)", raw)
+        if evidence_ids:
+            return list(dict.fromkeys(evidence_ids))
+        return list(dict.fromkeys(part.strip() for part in raw.split(",") if part.strip()))
+
+    @staticmethod
+    def _normalize_legacy_evidence_markers(answer: str) -> str:
+        """Recover malformed model output without expanding the public grammar."""
+        def replace(match: re.Match[str]) -> str:
+            ids = CitationCompiler._parse_ids(match.group(1))
+            return f"[[cite:{','.join(ids)}]]" if ids else ""
+
+        return LEGACY_EVIDENCE_CITATION_PATTERN.sub(replace, answer)
 
     @staticmethod
     def _auto_tag_exact_evidence(answer: str, evidence: dict[str, Evidence]) -> str:

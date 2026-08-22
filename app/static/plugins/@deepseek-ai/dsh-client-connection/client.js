@@ -10166,7 +10166,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 		}
 		function decorateCitationMarkers(answer, answerId) {
 			if (answerId === "") return answer;
-			return answer.replace(/\{\{cite:([^}\s]+)\}\}/g, `{{cite:${answerId}:$1}}`);
+			return answer.replace(/\{\{cite:(cit_\d+)\}\}/g, `{{cite:${answerId}:$1}}`);
 		}
 		function registerCitations(data) {
 			const answerId = asString(data.answer_id);

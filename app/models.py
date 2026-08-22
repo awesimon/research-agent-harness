@@ -83,6 +83,27 @@ class Citation(BaseModel):
     source_type: str
     locator_label: str | None = None
     open_url: str | None = None
+    source_ids: list[str] = Field(default_factory=list)
+    start_index: int = Field(default=0, ge=0)
+    end_index: int = Field(default=0, ge=0)
+
+
+class UrlCitationAnnotation(BaseModel):
+    """OpenAI Responses-compatible URL citation annotation."""
+
+    type: Literal["url_citation"] = "url_citation"
+    start_index: int = Field(ge=0)
+    end_index: int = Field(ge=0)
+    url: str
+    title: str
+
+
+class OutputText(BaseModel):
+    """OpenAI Responses-compatible assistant text content part."""
+
+    type: Literal["output_text"] = "output_text"
+    text: str
+    annotations: list[UrlCitationAnnotation] = Field(default_factory=list)
 
 
 class CitationDetail(Citation):
@@ -91,8 +112,9 @@ class CitationDetail(Citation):
 
 class CitationValidation(BaseModel):
     valid: bool
+    cited_source_ids: list[str] = Field(default_factory=list)
+    invalid_source_ids: list[str] = Field(default_factory=list)
     cited_evidence_ids: list[str] = Field(default_factory=list)
-    invalid_evidence_ids: list[str] = Field(default_factory=list)
     uncited_factual_claims: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -133,6 +155,7 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=20_000)
     user_id: str = Field(default="anonymous", min_length=1, max_length=200)
     session_id: str | None = Field(default=None, min_length=1, max_length=200)
+    workspace_id: str | None = Field(default=None, min_length=1, max_length=200)
     thread_id: str | None = None
     require_sources: bool = True
     retrieval_mode: Literal["auto", "always", "never"] = "auto"
@@ -155,7 +178,7 @@ class ChatResponse(BaseModel):
     session_id: str
     user_id: str
     run_id: str
-    answer: str
+    content: list[OutputText]
     citations: list[Citation]
     validation: CitationValidation
     usage: dict[str, int] = Field(default_factory=dict)
@@ -169,6 +192,7 @@ class RunStartResponse(BaseModel):
     run_id: str
     session_id: str
     user_id: str
+    turn_index: int = Field(ge=0)
     status: RunStatus = "queued"
 
 
@@ -176,6 +200,7 @@ class RunInfo(BaseModel):
     run_id: str
     session_id: str
     user_id: str
+    turn_index: int = Field(ge=0)
     status: RunStatus
     answer_id: str | None = None
     error: dict[str, Any] | None = None
@@ -187,9 +212,23 @@ class SessionSummary(BaseModel):
     session_id: str
     user_id: str
     title: str | None = None
+    workspace_id: str | None = None
     created_at: datetime
     updated_at: datetime
     last_event_seq: int = 0
+    running: bool = False
+    active_run_id: str | None = None
+    active_run_turn: int | None = Field(default=None, ge=0)
+
+
+class WorkspaceSummary(BaseModel):
+    workspace_id: str
+    user_id: str
+    path: str
+    title: str
+    session_ids: list[str] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
 
 
 class SkillInfo(BaseModel):

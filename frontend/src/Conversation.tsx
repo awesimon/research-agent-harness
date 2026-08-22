@@ -116,7 +116,7 @@ function ReasoningNode({ node }: { node: Extract<TrajectoryNode, { kind: 'reason
 
 function AssistantNode({ node }: { node: Extract<TrajectoryNode, { kind: 'assistant' }> }) {
   if (!node.text && !node.answer) return null
-  const text = node.answer?.answer ?? node.text
+  const text = node.answer?.content[0]?.text ?? node.text
   return (
     <div className={css.assistantNode} data-streaming={node.streaming || undefined}>
       {node.answer

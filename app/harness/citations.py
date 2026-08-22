@@ -4,61 +4,322 @@ import json
 import re
 from dataclasses import dataclass
 
-from app.models import Citation, CitationValidation, Evidence
+from app.models import (
+    Citation,
+    CitationValidation,
+    Evidence,
+    OutputText,
+    ToolExecutionResult,
+    UrlCitationAnnotation,
+)
 
 
-CITATION_PATTERN = re.compile(r"\[\[cite:([^\]]+)\]\]", re.IGNORECASE)
-PLACEHOLDER_PATTERN = re.compile(r"\{\{cite:(cit_\d+)\}\}")
-RAW_EVIDENCE_PATTERN = re.compile(r"(?<!cite:)\bev_[a-zA-Z0-9]+\b")
+# OpenAI's recommended citation-marker grammar for custom retrieval tools.
+CITATION_START = "\ue200"
+CITATION_DELIMITER = "\ue202"
+CITATION_STOP = "\ue201"
+SOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+LINE_LOCATOR_RE = re.compile(r"^L\d+(?:-L\d+)?$")
+CITATION_PATTERN = re.compile(
+    rf"{re.escape(CITATION_START)}"
+    rf"(?P<family>cite)"
+    rf"{re.escape(CITATION_DELIMITER)}"
+    rf"(?P<body>.*?)"
+    rf"{re.escape(CITATION_STOP)}",
+    re.DOTALL,
+)
+RAW_SOURCE_ID_RE = re.compile(r"(?<!\w)turn\d+(?:block|file|url)\d+(?!\w)")
+NONCANONICAL_CITATION_PATTERNS = (
+    re.compile(r"\[cite\](?P<body>.*?)\[/cite\]", re.IGNORECASE | re.DOTALL),
+    re.compile(r"\[\]\(\s*cite\s+(?P<body>[^)]*?)\)", re.IGNORECASE | re.DOTALL),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CitationSource:
+    source_id: str
+    evidence: Evidence
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedCitation:
+    raw: str
+    source_ids: list[str]
+    locator: str | None
+    start: int
+    end: int
 
 
 @dataclass(slots=True)
 class CompiledCitations:
-    rendered_answer: str
+    output_text: OutputText
     citations: list[Citation]
     validation: CitationValidation
 
 
-class CitationCompiler:
-    """Converts model evidence references into server-owned citation objects."""
+def citation_marker(*source_ids: str, locator: str | None = None) -> str:
+    fields = ["cite", *source_ids]
+    if locator is not None:
+        fields.append(locator)
+    return CITATION_START + CITATION_DELIMITER.join(fields) + CITATION_STOP
 
-    def compile(self, answer: str, evidence: dict[str, Evidence]) -> CompiledCitations:
-        answer = self._auto_tag_exact_evidence(answer, evidence)
+
+def citation_instructions() -> str:
+    """Prompt fragment matching OpenAI's official custom-retrieval guidance."""
+    example = citation_marker("turn0block0")
+    multiple_example = citation_marker("turn0block0", "turn0block1")
+    return f"""## Citations
+
+Retrieval tool results contain citable blocks. Each block is identified by the source
+reference ID in its `Citation Marker` (for example, `turn0block0`).
+
+Citations are references to those retrieved blocks. A citation to one source must be
+written exactly as `{CITATION_START}cite{CITATION_DELIMITER}turn\\d+block\\d+{CITATION_STOP}`
+(for example, `{example}`). A citation to multiple sources must use one marker with
+source IDs separated by `{CITATION_DELIMITER}` (for example, `{multiple_example}`).
+
+- Place citations at the end of the supported sentence, after punctuation.
+- Cite only retrieved blocks that directly support the claim.
+- Never invent source IDs or locators that were not returned by a tool.
+- Never write a source reference ID verbatim outside a citation marker.
+- Never use `[cite]...[/cite]`, `[](cite ...)`, Markdown links, footnotes, or any
+  other citation syntax. Only the private marker syntax above is valid.
+- Do not put citations inside Markdown bold, italics, links, or code fences.
+- A citation outside a code fence must not share a line with the closing fence.
+"""
+
+
+def normalize_model_citations(text: str) -> tuple[str, bool]:
+    """Normalize known provider deviations into the official private grammar."""
+    normalized = text
+    changed = False
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal changed
+        changed = True
+        source_ids = list(dict.fromkeys(RAW_SOURCE_ID_RE.findall(match.group("body"))))
+        return citation_marker(*source_ids) if source_ids else ""
+
+    for pattern in NONCANONICAL_CITATION_PATTERNS:
+        normalized = pattern.sub(replace, normalized)
+    marker_before_punctuation = re.compile(
+        rf"(?P<marker>{re.escape(CITATION_START)}cite"
+        rf"{re.escape(CITATION_DELIMITER)}.*?{re.escape(CITATION_STOP)})"
+        r"(?P<punctuation>[。！？.!?])",
+        re.DOTALL,
+    )
+    normalized, moved = marker_before_punctuation.subn(
+        r"\g<punctuation>\g<marker>", normalized
+    )
+    changed = changed or moved > 0
+    return normalized, changed
+
+
+class CitationStreamFilter:
+    """Hide canonical and known noncanonical citation syntax across stream chunks."""
+
+    _starts = (
+        (CITATION_START, CITATION_STOP),
+        ("[cite]", "[/cite]"),
+        ("[](cite", ")"),
+    )
+
+    def __init__(self) -> None:
+        self._pending = ""
+        self._stop: str | None = None
+
+    def feed(self, text: str) -> str:
+        self._pending += text
+        visible: list[str] = []
+        while self._pending:
+            if self._stop is not None:
+                stop_at = self._pending.find(self._stop)
+                if stop_at >= 0:
+                    self._pending = self._pending[stop_at + len(self._stop) :]
+                    self._stop = None
+                    continue
+                keep = min(len(self._pending), len(self._stop) - 1)
+                self._pending = self._pending[-keep:] if keep else ""
+                break
+
+            found = [
+                (self._pending.find(start), start, stop)
+                for start, stop in self._starts
+                if self._pending.find(start) >= 0
+            ]
+            if found:
+                start_at, start, stop = min(found, key=lambda item: item[0])
+                visible.append(self._pending[:start_at])
+                self._pending = self._pending[start_at + len(start) :]
+                self._stop = stop
+                continue
+
+            keep = max(
+                (
+                    length
+                    for start, _ in self._starts
+                    for length in range(1, min(len(start), len(self._pending)) + 1)
+                    if self._pending.endswith(start[:length])
+                ),
+                default=0,
+            )
+            emit_end = len(self._pending) - keep
+            visible.append(self._pending[:emit_end])
+            self._pending = self._pending[emit_end:]
+            break
+        return "".join(visible)
+
+    def finish(self) -> str:
+        if self._stop is not None:
+            self._pending = ""
+            self._stop = None
+            return ""
+        visible = self._pending
+        self._pending = ""
+        return visible
+
+
+def citable_tool_result(
+    result: ToolExecutionResult,
+    *,
+    tool_invocation_index: int,
+) -> tuple[str, dict[str, CitationSource]]:
+    """Represent retrieval evidence as OpenAI-recommended block-level sources."""
+    if not result.evidence:
+        return result.content, {}
+
+    sources: dict[str, CitationSource] = {}
+    blocks: list[str] = []
+    for block_index, evidence in enumerate(result.evidence):
+        source_id = f"turn{tool_invocation_index}block{block_index}"
+        sources[source_id] = CitationSource(source_id=source_id, evidence=evidence)
+        metadata = [
+            f"Citation Marker: {citation_marker(source_id)}",
+            f"Title: {evidence.title}",
+        ]
+        if evidence.uri:
+            metadata.append(f"URL: {evidence.uri}")
+        if evidence.published_at:
+            metadata.append(f"Published: {evidence.published_at}")
+        if evidence.locator.label:
+            metadata.append(f"Locator: {evidence.locator.label}")
+        metadata.extend(("", f"[Block{block_index + 1}]", evidence.excerpt.strip()))
+        blocks.append("\n".join(metadata))
+    return "\n\n".join(blocks), sources
+
+
+def extract_citations(text: str) -> list[ParsedCitation]:
+    """Parse OpenAI citation markers while preserving their raw offsets."""
+    citations: list[ParsedCitation] = []
+    for match in CITATION_PATTERN.finditer(text):
+        parts = [
+            part.strip()
+            for part in match.group("body").split(CITATION_DELIMITER)
+            if part.strip()
+        ]
+        if not parts:
+            continue
+        locator = parts.pop() if LINE_LOCATOR_RE.fullmatch(parts[-1]) else None
+        source_ids = [part for part in parts if SOURCE_ID_RE.fullmatch(part)]
+        if not source_ids:
+            continue
+        citations.append(
+            ParsedCitation(
+                raw=match.group(0),
+                source_ids=list(dict.fromkeys(source_ids)),
+                locator=locator,
+                start=match.start(),
+                end=match.end(),
+            )
+        )
+    return citations
+
+
+class CitationCompiler:
+    """Validate official model markers and emit OpenAI-style output annotations."""
+
+    def compile(
+        self,
+        answer: str,
+        sources: dict[str, CitationSource],
+    ) -> CompiledCitations:
+        answer, normalized_noncanonical = normalize_model_citations(answer)
+        parsed = extract_citations(answer)
         citations: list[Citation] = []
-        cited_ids: list[str] = []
-        invalid_ids: list[str] = []
+        annotations: list[UrlCitationAnnotation] = []
+        cited_source_ids: list[str] = []
+        cited_evidence_ids: list[str] = []
+        invalid_source_ids: list[str] = []
         output_parts: list[str] = []
         cursor = 0
 
-        for index, match in enumerate(CITATION_PATTERN.finditer(answer), start=1):
-            output_parts.append(answer[cursor : match.start()])
-            requested_ids = self._parse_ids(match.group(1))
-            valid_ids = [item_id for item_id in requested_ids if item_id in evidence]
-            invalid_ids.extend(item_id for item_id in requested_ids if item_id not in evidence)
-            if not valid_ids:
-                cursor = match.end()
-                continue
-
-            citation_id = f"cit_{index:03d}"
-            claim = self._preceding_claim(answer[: match.start()])
-            items = [evidence[item_id] for item_id in valid_ids]
-            citations.append(self._citation(citation_id, index, claim, items))
-            cited_ids.extend(valid_ids)
-            output_parts.append(f"{{{{cite:{citation_id}}}}}")
-            cursor = match.end()
+        for marker in parsed:
+            output_parts.append(answer[cursor : marker.start])
+            valid_ids = [source_id for source_id in marker.source_ids if source_id in sources]
+            invalid_source_ids.extend(
+                source_id for source_id in marker.source_ids if source_id not in sources
+            )
+            if valid_ids:
+                current_text = "".join(output_parts)
+                claim, start_index, end_index = self._preceding_claim(current_text)
+                items = [sources[source_id].evidence for source_id in valid_ids]
+                index = len(citations) + 1
+                citations.append(
+                    self._citation(
+                        citation_id=f"cit_{index:03d}",
+                        display_index=index,
+                        claim=claim,
+                        items=items,
+                        source_ids=valid_ids,
+                        start_index=start_index,
+                        end_index=end_index,
+                    )
+                )
+                for item in items:
+                    if item.uri:
+                        annotations.append(
+                            UrlCitationAnnotation(
+                                start_index=start_index,
+                                end_index=end_index,
+                                url=item.uri,
+                                title=item.title,
+                            )
+                        )
+                cited_source_ids.extend(valid_ids)
+                cited_evidence_ids.extend(item.id for item in items)
+            cursor = marker.end
 
         output_parts.append(answer[cursor:])
-        rendered = "".join(output_parts).strip()
-        rendered = RAW_EVIDENCE_PATTERN.sub("", rendered)
-        rendered = re.sub(r"[（(]\s*[;；,，]*\s*[）)]", "", rendered)
+        rendered = "".join(output_parts)
+
+        # Malformed private markers cannot become trusted annotations.
+        rendered = re.sub(
+            rf"{re.escape(CITATION_START)}.*?{re.escape(CITATION_STOP)}",
+            "",
+            rendered,
+            flags=re.DOTALL,
+        )
+        raw_source_mentions = RAW_SOURCE_ID_RE.findall(rendered)
+        rendered = RAW_SOURCE_ID_RE.sub("", rendered)
+        rendered, annotations, citations = self._trim_output(
+            rendered, annotations, citations
+        )
+
         uncited_claims = self._find_uncited_factual_claims(answer)
         warnings: list[str] = []
-        if evidence and not citations:
+        if sources and not citations:
             warnings.append("Evidence was retrieved but the answer contains no valid citations.")
         if uncited_claims:
             warnings.append("Some number-bearing factual claims have no nearby citation.")
-        if invalid_ids:
-            warnings.append("The answer referenced evidence IDs that do not exist in this run.")
+        if invalid_source_ids:
+            warnings.append("The answer referenced source IDs that do not exist in this run.")
+        if raw_source_mentions:
+            warnings.append("The answer exposed source IDs outside citation markers.")
+        if normalized_noncanonical:
+            warnings.append(
+                "The model emitted noncanonical citation syntax; it was normalized "
+                "before producing output annotations."
+            )
         unsupported = [
             citation.id
             for citation in citations
@@ -70,102 +331,80 @@ class CitationCompiler:
             )
         validation = CitationValidation(
             valid=(
-                not invalid_ids
+                not invalid_source_ids
+                and not raw_source_mentions
                 and not unsupported
-                and (bool(citations) or not evidence)
-                and (not evidence or not uncited_claims)
+                and (bool(citations) or not sources)
+                and (not sources or not uncited_claims)
             ),
-            cited_evidence_ids=list(dict.fromkeys(cited_ids)),
-            invalid_evidence_ids=list(dict.fromkeys(invalid_ids)),
+            cited_source_ids=list(dict.fromkeys(cited_source_ids)),
+            invalid_source_ids=list(dict.fromkeys(invalid_source_ids)),
+            cited_evidence_ids=list(dict.fromkeys(cited_evidence_ids)),
             uncited_factual_claims=uncited_claims,
             warnings=warnings,
         )
         return CompiledCitations(
-            rendered_answer=rendered,
+            output_text=OutputText(text=rendered, annotations=annotations),
             citations=citations,
             validation=validation,
         )
 
     @staticmethod
-    def _parse_ids(raw: str) -> list[str]:
-        return list(
-            dict.fromkeys(
-                part.strip() for part in raw.split(",") if part.strip()
+    def _trim_output(
+        text: str,
+        annotations: list[UrlCitationAnnotation],
+        citations: list[Citation],
+    ) -> tuple[str, list[UrlCitationAnnotation], list[Citation]]:
+        leading = len(text) - len(text.lstrip())
+        trimmed = text.strip()
+        limit = len(trimmed)
+        for annotation in annotations:
+            annotation.start_index = max(0, min(limit, annotation.start_index - leading))
+            annotation.end_index = max(
+                annotation.start_index,
+                min(limit, annotation.end_index - leading),
             )
-        )
+        for citation in citations:
+            citation.start_index = max(0, min(limit, citation.start_index - leading))
+            citation.end_index = max(
+                citation.start_index,
+                min(limit, citation.end_index - leading),
+            )
+        return trimmed, annotations, citations
 
     @staticmethod
-    def _auto_tag_exact_evidence(answer: str, evidence: dict[str, Evidence]) -> str:
-        """Recover omitted tags only when a line names an exact server-known source."""
-        tagged_lines: list[str] = []
-        for line in answer.splitlines():
-            if not line.strip():
-                tagged_lines.append(line)
-                continue
-            without_tags = CITATION_PATTERN.sub("", line)
-            raw_mentions = [
-                item_id
-                for item_id in evidence
-                if re.search(rf"(?<!\w){re.escape(item_id)}(?!\w)", without_tags)
-            ]
-            existing = CITATION_PATTERN.search(line)
-            if existing:
-                missing = [
-                    item_id
-                    for item_id in raw_mentions
-                    if item_id not in CitationCompiler._parse_ids(existing.group(1))
-                ]
-                if missing:
-                    merged = CitationCompiler._parse_ids(existing.group(1)) + missing
-                    line = (
-                        line[: existing.start()]
-                        + f"[[cite:{','.join(merged)}]]"
-                        + line[existing.end() :]
-                    )
-                tagged_lines.append(line)
-                continue
-            lowered = line.casefold()
-            matched: list[str] = list(raw_mentions)
-            for item_id, item in evidence.items():
-                exact_title = item.title.strip().rstrip(" .。").casefold()
-                exact_uri = (item.uri or "").strip().casefold()
-                object_id = item.source_object_id.strip()
-                if (
-                    (len(exact_title) >= 12 and exact_title in lowered)
-                    or (exact_uri and exact_uri in lowered)
-                    or (
-                        len(object_id) >= 6
-                        and re.search(rf"(?<!\w){re.escape(object_id)}(?!\w)", line)
-                    )
-                ):
-                    if item_id not in matched:
-                        matched.append(item_id)
-            if matched:
-                line = f"{line.rstrip()} [[cite:{','.join(matched)}]]"
-            tagged_lines.append(line)
-        return "\n".join(tagged_lines)
-
-    @staticmethod
-    def _preceding_claim(prefix: str) -> str:
-        # When one sentence contains several independently cited records, a later
-        # citation must not inherit IDs/numbers from the earlier cited clause.
-        prefix = CITATION_PATTERN.split(prefix)[-1]
-        cleaned = re.sub(r"\s+", " ", prefix).strip()
-        if not cleaned:
-            return ""
-        parts = re.split(
-            r"\n+|(?<=[。！？!?])\s*|(?<=[.])\s+(?=[A-Z0-9])",
-            prefix.strip(),
+    def _preceding_claim(prefix: str) -> tuple[str, int, int]:
+        end = len(prefix.rstrip())
+        if end == 0:
+            return "", 0, 0
+        boundary = max(
+            prefix.rfind("\n", 0, end),
+            prefix.rfind("。", 0, max(0, end - 1)),
+            prefix.rfind("！", 0, max(0, end - 1)),
+            prefix.rfind("？", 0, max(0, end - 1)),
+            prefix.rfind(". ", 0, max(0, end - 1)),
+            prefix.rfind("! ", 0, max(0, end - 1)),
+            prefix.rfind("? ", 0, max(0, end - 1)),
         )
-        claim = next((part.strip() for part in reversed(parts) if part.strip()), cleaned)
-        return re.sub(r"^[#>*\-\d.\s]+", "", claim)[-500:]
+        start = boundary + 1
+        while start < end and prefix[start].isspace():
+            start += 1
+        markdown_prefix = re.match(r"[#>*\-\d.\s]+", prefix[start:end])
+        if markdown_prefix:
+            start += markdown_prefix.end()
+        claim = re.sub(r"\s+", " ", prefix[start:end]).strip()[-500:]
+        return claim, start, end
 
     def _citation(
         self,
+        *,
         citation_id: str,
         display_index: int,
         claim: str,
         items: list[Evidence],
+        source_ids: list[str],
+        start_index: int,
+        end_index: int,
     ) -> Citation:
         primary = items[0]
         status = self._support_status(claim, items)
@@ -174,13 +413,11 @@ class CitationCompiler:
             source_title = primary.title
             source_type = primary.source_type
             locator_label = primary.locator.label
-            url = primary.uri
         else:
             summary = " ".join(item.summary for item in items[:2])
             source_title = f"{len(items)} sources"
             source_type = "multiple"
             locator_label = None
-            url = primary.uri
         return Citation(
             id=citation_id,
             display_index=display_index,
@@ -191,7 +428,10 @@ class CitationCompiler:
             source_title=source_title,
             source_type=source_type,
             locator_label=locator_label,
-            open_url=url,
+            open_url=primary.uri,
+            source_ids=source_ids,
+            start_index=start_index,
+            end_index=end_index,
         )
 
     @staticmethod
@@ -204,7 +444,7 @@ class CitationCompiler:
             )
             for item in items
         ).lower()
-        claim_text = RAW_EVIDENCE_PATTERN.sub("", claim.lower())
+        claim_text = claim.lower()
         claim_numbers = CitationCompiler._numeric_values(claim_text)
         evidence_numbers = CitationCompiler._numeric_values(evidence_text)
         if claim_numbers and not claim_numbers.issubset(evidence_numbers):
@@ -217,12 +457,10 @@ class CitationCompiler:
         overlap = sum(1 for term in terms if term in evidence_text)
         if claim_numbers or overlap >= min(2, max(1, len(terms))):
             return "verified"
-        # Cross-language claims cannot be verified lexically; preserve the citation but mark it partial.
         return "partial"
 
     @staticmethod
     def _numeric_values(text: str) -> set[float]:
-        """Normalize locale formatting and common magnitude words before comparison."""
         normalized = re.sub(r"(?<=\d)\s+(?=\d{3}(?:\D|$))", "", text.lower())
         values: set[float] = set()
         word_numbers = {
@@ -269,13 +507,9 @@ class CitationCompiler:
             if not stripped:
                 previous_line_cited = False
                 continue
-            # Markdown headings label the supported block below and are not
-            # standalone prose claims for citation-coverage purposes.
             if stripped.startswith("#"):
                 previous_line_cited = False
                 continue
-            # A citation at the end of a bullet supports the whole bullet even if
-            # an evidence summary contains more than one internal sentence.
             if CITATION_PATTERN.search(line):
                 previous_line_cited = True
                 continue

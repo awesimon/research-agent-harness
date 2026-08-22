@@ -20,8 +20,8 @@ them.” Research Agent Harness treats the surrounding runtime as a first-class 
   retries, graceful finalization, and model protocol adapters;
 - the **Evidence Ledger** normalizes source records into immutable evidence
   objects instead of trusting prose returned by a tool;
-- the **Citation Compiler** validates model evidence IDs, assigns stable
-  display labels, and serves authorized hover details;
+- the **Citation Compiler** parses OpenAI's official custom-retrieval markers,
+  validates source references, and emits `output_text` URL annotations;
 - the **Trajectory Ledger** persists reasoning, assistant output, tool calls,
   tool results, and terminal state for reconnectable UI rendering;
 - the **Cordis plugin layer** keeps source connectors and product features
@@ -70,10 +70,10 @@ User / API / UI ── POST run ──► RunManager (browser-independent task)
       │
       ├── Evidence Ledger ──► normalized, immutable source records
       │
-      └── CitationCompiler ─► {{cite:cit_001}} + hover metadata
+      └── CitationCompiler ─► output_text.text + url_citation annotations
 ```
 
-The model never owns visible citation numbers. It emits exact evidence references such as `[[cite:ev_abc]]`; the server validates those IDs, assigns display order, and persists the citation-to-evidence relationship.
+Retrieval results are exposed to the model as block-level sources with stable IDs such as `turn0block0` and OpenAI's recommended private Citation Marker grammar (`\uE200cite\uE202turn0block0\uE201`). The server parses and validates those markers, removes them before display, and returns clean `output_text.text` plus OpenAI-compatible `url_citation` annotations. Known provider deviations such as `[cite]turn0block0[/cite]` are normalized only at this parser boundary; invalid or invented IDs remain rejected, and neither syntax is exposed through the public response or stream. The browser renders annotations directly from the typed message; no citation placeholder or global registry is part of the public protocol. See the official [citation-formatting guide](https://developers.openai.com/api/docs/guides/citation-formatting) and [web-search citation output](https://developers.openai.com/api/docs/guides/tools-web-search).
 
 ### Agent modes
 
@@ -94,15 +94,18 @@ the durable `run_started` event.
 
 The frontend follows the DeepSeek Harness web stack: React 18, TypeScript 6,
 Vite 6, Zustand 4.4.7, Immer 10.1.1, TanStack Virtual, pnpm, and CSS Modules.
-The display layer includes the resizable three-column AppFrame, grouped and
-searchable sessions, semantic conversation nodes, expandable tool rows, a
-shared details inspector, and the filtered/virtualized trajectory timeline.
+The checked-in production bundle under `app/static` includes the resizable
+three-column AppFrame, project/workspace grouping, a separate Recent section
+for unassociated conversations, semantic conversation nodes, expandable tool
+rows, a shared details inspector, and the filtered/virtualized trajectory
+timeline.
 It directly uses
 the MIT-licensed `@deepseek-ai/dsh-client-ui-primitives` package for Markdown,
 code highlighting, disclosure rows, JSON inspection, hover cards, icons, and
-state indicators. The FastAPI/SSE adapter and local workspace sidebar remain
-project-specific; DeepSeek's Cordis runtime, RPC protocol, Session object layer,
-and `ui-workspace` package are intentionally not embedded.
+state indicators. The FastAPI/SSE adapter and project persistence remain
+application-specific; the display layer reuses DeepSeek Harness' Cordis
+runtime, RPC contracts, Session object layer, and `ui-workspace`. The retained
+local-workspace adapter is not exposed in the current SaaS profile.
 
 DeepSeek names and brand assets are not used as product identity. Upstream
 attribution and the MIT notice are in `frontend/THIRD_PARTY_NOTICES.md`.
@@ -117,22 +120,17 @@ cp .env.example .env
 
 Edit `.env` and set `LLM_API_KEY`. Do not commit `.env`.
 
-Install and build the frontend:
+The Cordis production bundle is checked in, so running the Python service does
+not require a frontend build. `frontend/` is the preserved pre-Cordis UI source
+and is not the bundle served by the current application.
 
-```bash
-cd frontend
-pnpm install
-pnpm build
-cd ..
-```
-
-For the Ark Coding Plan endpoint used by this project:
+For the Alibaba Cloud Model Studio compatible endpoint used by this project:
 
 ```dotenv
-LLM_BASE_URL=https://ark.cn-beijing.volces.com/api/coding
-LLM_API_STYLE=anthropic
+LLM_BASE_URL=https://llm-7i80wcrjtcx6gbdo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+LLM_API_STYLE=openai
 LLM_AUTH_MODE=auto
-LLM_MODEL=deepseek-v4-flash-ga-260731
+LLM_MODEL=deepseek-v4-flash-0731
 LLM_API_KEY=your-key
 ```
 
@@ -178,6 +176,24 @@ curl http://localhost:8000/api/chat \
 boolean. The browser composer stores these preferences locally and sends them
 with the next run.
 
+The response carries finalized text in `content[0]`:
+
+```json
+{
+  "content": [{
+    "type": "output_text",
+    "text": "A source-backed answer.",
+    "annotations": [{
+      "type": "url_citation",
+      "start_index": 0,
+      "end_index": 23,
+      "url": "https://example.org/source",
+      "title": "Source title"
+    }]
+  }]
+}
+```
+
 ### Streaming chat
 
 The durable protocol separates command submission from event delivery:
@@ -188,6 +204,9 @@ GET  /api/sessions/{session_id}/stream?user_id=...&after={last_seq}
 GET  /api/sessions/{session_id}/events?user_id=...&after={last_seq}
 GET  /api/runs/{run_id}?user_id=...
 GET  /api/sessions?user_id=...
+GET  /api/workspaces?user_id=...
+POST /api/workspaces?user_id=...
+PATCH|DELETE /api/workspaces/{workspace_id}?user_id=...
 ```
 
 `POST /api/runs` returns `202` immediately. The Agent continues if the browser disconnects. Every SSE frame has an `id` equal to the durable SQLite event sequence. EventSource reconnects with `Last-Event-ID`; callers can also send `after` explicitly. History catch-up is subscribed-before-read and sequence-deduplicated, so an event cannot be lost in the handoff from replay to live delivery.
@@ -206,6 +225,13 @@ Unlike the older implementation, disconnecting this response does not cancel the
 ### User and session binding
 
 Run requests accept `user_id` and `session_id`. A session is permanently bound to the first user ID that creates it; cross-user reads, continuation, run inspection, and citation resolution return `403`. These IDs establish application-level ownership, not authentication—production deployments should derive `user_id` from an authenticated principal rather than trusting request input.
+
+`workspace_id` is optional. Sessions created inside a project persist that
+association; sessions without it are shown under Recent. Deleting a project
+removes only the workspace registration and moves its conversations to Recent;
+conversation history is not deleted. Projects are SaaS-side conversation
+groups and do not select or store a user directory. The underlying workspace
+path contract remains available for a future local-workspace mode.
 
 ### Citation detail
 
@@ -237,7 +263,7 @@ registry.register(ToolSpec(
 ))
 ```
 
-For a retrieval tool, normalize each source record into an `Evidence` object. Tool result prose is only an observation for the model; the `Evidence` object is the authoritative citation record.
+For a retrieval tool, normalize each source record into an `Evidence` object. The harness turns those records into official citable blocks centrally; connector-authored prose is not a citation protocol, and the `Evidence` object remains the authoritative audit record.
 
 ## Adding a skill
 
@@ -261,11 +287,11 @@ Only skill metadata is placed in the initial system context. Full instructions a
 
 The built-in validator guarantees that:
 
-- every rendered citation references evidence recorded in the current run;
-- model-invented evidence IDs are rejected and trigger a repair turn;
-- the visible citation label is generated by the server;
+- every emitted annotation references a citable source returned in the current run;
+- model-invented source IDs are rejected;
+- private model markers and raw source IDs are removed before display;
+- annotation ranges are persisted with the clean output text;
 - source excerpts, locators, hashes, and retrieval times remain available for audit;
-- exact source titles, URIs, and stable object IDs can recover an omitted model tag;
 - numeric claims are checked after locale/magnitude normalization (`1,600`, `1600`, `4,400 万`, `44 million`);
 - numeric claims without a nearby citation produce warnings.
 
@@ -296,4 +322,4 @@ The included semantic support check is intentionally conservative and lexical. F
 - Single-source questions stop retrieval after one successful result set with at least three records; explicit multi-source questions may use up to `MAX_RETRIEVAL_ROUNDS`.
 - Equivalent tool name/argument calls are fingerprinted and skipped within a run.
 - Tool registrations carry routing metadata (`kind`, `best_for`, `parallel_safe`) that is compiled into the planning prompt, encouraging source selection rather than speculative fan-out.
-- Invalid evidence IDs, missing citations, and numeric conflicts between a claim and its cited record trigger a complete-answer repair turn. If repair cannot complete safely, the server returns a deterministic, citation-backed bibliographic fallback without adding model-memory claims.
+- Invalid source IDs, missing citations, and numeric conflicts make citation validation fail. If the model returns no usable final text, the server returns a deterministic, citation-backed bibliographic fallback without adding model-memory claims.

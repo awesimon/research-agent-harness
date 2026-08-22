@@ -8,7 +8,13 @@ from typing import Any
 from uuid import uuid4
 
 from app.db import SQLiteStore
-from app.harness.citations import CitationCompiler
+from app.harness.citations import (
+    CitationCompiler,
+    CitationSource,
+    CitationStreamFilter,
+    citable_tool_result,
+    citation_marker,
+)
 from app.harness.context import ContextCompiler
 from app.harness.llm import LLMClient
 from app.harness.routing import RetrievalMode, RetrievalRouter
@@ -79,8 +85,9 @@ class AgentHarness:
         prior_history = self.store.conversation_history(thread_id)
         usage = {"input_tokens": 0, "output_tokens": 0}
         tool_call_count = 0
+        tool_invocation_count = 0
+        citation_sources: dict[str, CitationSource] = {}
         retrieval_rounds = 0
-        repair_count = 0
         seen_tool_calls: set[str] = set()
         force_finalize = False
         tools_disabled = False
@@ -159,11 +166,10 @@ class AgentHarness:
                 last_turn = turn
                 finalizing = force_finalize or turn == self.max_turns
                 if finalizing and not finalization_prompt_added:
-                    evidence = self.store.get_run_evidence(thread_id, run_id)
                     messages.append(
                         ChatMessage(
                             role="user",
-                            content=self._finalization_instruction(evidence),
+                            content=self._finalization_instruction(citation_sources),
                         )
                     )
                     finalization_prompt_added = True
@@ -206,6 +212,7 @@ class AgentHarness:
                     turn=turn,
                     messages=messages,
                     tools=available_tools,
+                    thinking_mode=thinking_mode,
                     on_event=on_event,
                 )
                 usage["input_tokens"] += response.usage.get("input_tokens", 0)
@@ -264,6 +271,12 @@ class AgentHarness:
                     ):
                         retrieval_rounds += 1
                     for call, result in zip(response.tool_calls, results, strict=True):
+                        model_content, new_sources = citable_tool_result(
+                            result,
+                            tool_invocation_index=tool_invocation_count,
+                        )
+                        tool_invocation_count += 1
+                        citation_sources.update(new_sources)
                         for item in result.evidence:
                             self.store.save_evidence(thread_id, run_id, item)
                         messages.append(
@@ -271,7 +284,7 @@ class AgentHarness:
                                 role="tool",
                                 name=call.name,
                                 tool_call_id=call.id,
-                                content=result.content[:30_000],
+                                content=model_content[:30_000],
                             )
                         )
                         event_type = "skill_loaded" if call.name == "load_skill" and not result.is_error else "tool_result"
@@ -284,6 +297,7 @@ class AgentHarness:
                                 "tool": call.name,
                                 "is_error": result.is_error,
                                 "evidence_ids": [item.id for item in result.evidence],
+                                "citation_source_ids": list(new_sources),
                                 "metadata": result.metadata,
                                 "turn": turn,
                                 "content": result.content[:30_000],
@@ -345,53 +359,9 @@ class AgentHarness:
                         "the call was skipped."
                     )
                 if not answer_text:
-                    answer_text = self._fallback_answer(evidence)
+                    answer_text = self._fallback_answer(citation_sources)
                     fallback_warnings.append(
                         "The model returned no final text; an evidence-based fallback was generated."
-                    )
-
-                compiled = self.citation_compiler.compile(answer_text, evidence)
-                retrieval_required = decision.retrieval_required
-                citation_coverage_required = require_sources and bool(evidence)
-                needs_repair = (
-                    (retrieval_required and not evidence)
-                    or (bool(evidence) and not compiled.citations)
-                    or bool(compiled.validation.invalid_evidence_ids)
-                    or (
-                        citation_coverage_required
-                        and bool(compiled.validation.uncited_factual_claims)
-                    )
-                    or any(
-                        citation.verification_status == "unsupported"
-                        for citation in compiled.citations
-                    )
-                )
-                if needs_repair and repair_count < 2 and not finalizing:
-                    repair_count += 1
-                    messages.append(
-                        ChatMessage(
-                            role="user",
-                            content=self._repair_instruction(
-                                require_sources=require_sources,
-                                retrieval_required=retrieval_required,
-                                has_evidence=bool(evidence),
-                                invalid_ids=compiled.validation.invalid_evidence_ids,
-                                unsupported_claims=[
-                                    citation.claim
-                                    for citation in compiled.citations
-                                    if citation.verification_status == "unsupported"
-                                ],
-                                uncited_claims=compiled.validation.uncited_factual_claims,
-                            ),
-                        )
-                    )
-                    continue
-
-                if needs_repair:
-                    answer_text = self._fallback_answer(evidence)
-                    fallback_warnings.append(
-                        "A citation-complete model answer was unavailable; "
-                        "an evidence-based fallback was generated."
                     )
                 if finalizing:
                     fallback_warnings.append(
@@ -405,6 +375,7 @@ class AgentHarness:
                     run_id=run_id,
                     answer_text=answer_text,
                     evidence=evidence,
+                    citation_sources=citation_sources,
                     user_id=user_id,
                     require_sources=require_sources
                     and (bool(evidence) or decision.retrieval_required),
@@ -419,8 +390,9 @@ class AgentHarness:
                 answer_id=answer_id,
                 thread_id=thread_id,
                 run_id=run_id,
-                answer_text=self._fallback_answer(evidence),
+                answer_text=self._fallback_answer(citation_sources),
                 evidence=evidence,
+                citation_sources=citation_sources,
                 user_id=user_id,
                 require_sources=require_sources
                 and (bool(evidence) or decision.retrieval_required),
@@ -450,12 +422,13 @@ class AgentHarness:
         turn: int,
         messages: list[ChatMessage],
         tools: list[Any],
+        thinking_mode: bool,
         on_event: EventCallback | None,
     ) -> tuple[LLMResponse, str]:
         message_id = f"msg_{uuid4().hex}"
         stream = getattr(self.llm, "stream", None)
         if not callable(stream):
-            response = await self.llm.complete(messages, tools)
+            response = await self._complete_llm(messages, tools, thinking_mode)
             return response, message_id
 
         final_response: LLMResponse | None = None
@@ -463,28 +436,41 @@ class AgentHarness:
         pending_type: str | None = None
         pending_text = ""
         last_flush_at = time.monotonic()
+        citation_filter = CitationStreamFilter()
 
         async def flush_delta() -> None:
-            nonlocal pending_type, pending_text, last_flush_at, emitted_delta
+            nonlocal pending_type, pending_text, last_flush_at
+            nonlocal emitted_delta
             if pending_type is None or not pending_text:
                 return
-            emitted_delta = True
+            public_text = (
+                citation_filter.feed(pending_text)
+                if pending_type == "text_delta"
+                else pending_text
+            )
             event_type = (
                 "reasoning_delta" if pending_type == "reasoning_delta" else "assistant_delta"
             )
-            await self._emit(
-                thread_id,
-                run_id,
-                event_type,
-                {"message_id": message_id, "turn": turn, "delta": pending_text},
-                on_event,
-            )
+            if public_text:
+                emitted_delta = True
+                await self._emit(
+                    thread_id,
+                    run_id,
+                    event_type,
+                    {"message_id": message_id, "turn": turn, "delta": public_text},
+                    on_event,
+                )
             pending_type = None
             pending_text = ""
             last_flush_at = time.monotonic()
 
         try:
-            async for chunk in stream(messages, tools):
+            stream_result = (
+                stream(messages, tools, thinking=thinking_mode)
+                if self._accepts_thinking(stream)
+                else stream(messages, tools)
+            )
+            async for chunk in stream_result:
                 if chunk.type == "final":
                     await flush_delta()
                     final_response = chunk.response
@@ -498,16 +484,49 @@ class AgentHarness:
                 if len(pending_text) >= 96 or time.monotonic() - last_flush_at >= 0.06:
                     await flush_delta()
             await flush_delta()
+            trailing_text = citation_filter.finish()
+            if trailing_text:
+                emitted_delta = True
+                await self._emit(
+                    thread_id,
+                    run_id,
+                    "assistant_delta",
+                    {"message_id": message_id, "turn": turn, "delta": trailing_text},
+                    on_event,
+                )
         except Exception:
             if emitted_delta:
                 raise
-            return await self.llm.complete(messages, tools), message_id
+            return await self._complete_llm(messages, tools, thinking_mode), message_id
 
         if final_response is None:
             if emitted_delta:
                 raise RuntimeError("LLM stream ended without a final response")
-            return await self.llm.complete(messages, tools), message_id
+            return await self._complete_llm(messages, tools, thinking_mode), message_id
         return final_response, message_id
+
+    async def _complete_llm(
+        self,
+        messages: list[ChatMessage],
+        tools: list[Any],
+        thinking_mode: bool,
+    ) -> LLMResponse:
+        complete = self.llm.complete
+        if self._accepts_thinking(complete):
+            return await complete(messages, tools, thinking=thinking_mode)
+        return await complete(messages, tools)
+
+    @staticmethod
+    def _accepts_thinking(method: Any) -> bool:
+        try:
+            parameters = inspect.signature(method).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            parameter.name == "thinking"
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
 
     async def _complete_answer(
         self,
@@ -517,6 +536,7 @@ class AgentHarness:
         run_id: str,
         answer_text: str,
         evidence: dict[str, Evidence],
+        citation_sources: dict[str, CitationSource],
         user_id: str,
         require_sources: bool,
         extra_warnings: list[str],
@@ -524,7 +544,7 @@ class AgentHarness:
         turns: int,
         on_event: EventCallback | None,
     ) -> ChatResponse:
-        compiled = self.citation_compiler.compile(answer_text, evidence)
+        compiled = self.citation_compiler.compile(answer_text, citation_sources)
         if require_sources and not evidence:
             compiled.validation.valid = False
             compiled.validation.warnings.append(
@@ -546,7 +566,7 @@ class AgentHarness:
             thread_id=thread_id,
             run_id=run_id,
             raw_answer=answer_text,
-            rendered_answer=compiled.rendered_answer,
+            output_text=compiled.output_text,
             citations=compiled.citations,
             validation=compiled.validation,
         )
@@ -556,7 +576,7 @@ class AgentHarness:
             session_id=thread_id,
             user_id=user_id,
             run_id=run_id,
-            answer=compiled.rendered_answer,
+            content=[compiled.output_text],
             citations=compiled.citations,
             validation=compiled.validation,
             usage=usage,
@@ -568,8 +588,12 @@ class AgentHarness:
             "answer_completed",
             {
                 "answer_id": answer_id,
-                "answer": compiled.rendered_answer,
+                "content": [compiled.output_text.model_dump(mode="json")],
+                "citations": [
+                    citation.model_dump(mode="json") for citation in compiled.citations
+                ],
                 "citation_count": len(compiled.citations),
+                "turn": turns,
             },
             on_event,
         )
@@ -696,15 +720,16 @@ class AgentHarness:
         ]
 
     @staticmethod
-    def _finalization_instruction(evidence: dict[str, Evidence]) -> str:
-        if evidence:
-            evidence_ids = ", ".join(evidence)
+    def _finalization_instruction(sources: dict[str, CitationSource]) -> str:
+        if sources:
+            source_ids = ", ".join(sources)
             return (
                 "This is the final turn for this run. Do not call any more tools. "
                 "Answer now using only the evidence already retrieved. Give the best useful "
                 "partial answer if the research is incomplete, state important limitations, "
-                "and cite factual claims with the exact available evidence IDs: "
-                f"{evidence_ids}. Use [[cite:ev_id]] syntax."
+                "and cite factual claims with the exact available source reference IDs: "
+                f"{source_ids}. Use only the Citation Marker syntax defined in the system "
+                "instructions."
             )
         return (
             "This is the final turn for this run. Do not call any more tools. "
@@ -713,66 +738,34 @@ class AgentHarness:
         )
 
     @staticmethod
-    def _fallback_answer(evidence: dict[str, Evidence]) -> str:
-        if not evidence:
+    def _fallback_answer(sources: dict[str, CitationSource]) -> str:
+        if not sources:
             return (
                 "在本次执行预算内没有取得足够的可引用证据，因此暂时无法给出可靠的"
                 "来源化结论。可以缩小问题范围、指定数据源，或提高执行预算后重试。"
             )
 
         lines = [
-            "本轮已完成检索，但综合答案未能通过全部引用校验。",
-            "以下仅列出服务端已核验的来源记录，不补充未经证据支持的结论：",
+            "本轮已完成检索，但模型未生成可用的最终答复。",
+            "以下列出本轮取得的来源记录：",
         ]
         ordered = sorted(
-            evidence.values(),
-            key=lambda item: (item.source_type, item.published_at or "9999", item.title),
+            sources.values(),
+            key=lambda source: (
+                source.evidence.source_type,
+                source.evidence.published_at or "9999",
+                source.evidence.title,
+            ),
         )
-        for item in ordered[:8]:
+        for source_item in ordered[:8]:
+            item = source_item.evidence
             source = item.source_type.upper()
             date = f"（{item.published_at}）" if item.published_at else ""
-            lines.append(f"- [{source}] {item.title}{date} [[cite:{item.id}]]")
+            lines.append(
+                f"- [{source}] {item.title}{date} {citation_marker(source_item.source_id)}"
+            )
         lines.append("这些是阶段性结果；可缩小问题范围或指定数据源后继续。")
         return "\n".join(lines)
-
-    @staticmethod
-    def _repair_instruction(
-        *,
-        require_sources: bool,
-        retrieval_required: bool,
-        has_evidence: bool,
-        invalid_ids: list[str],
-        unsupported_claims: list[str],
-        uncited_claims: list[str],
-    ) -> str:
-        if retrieval_required and not has_evidence:
-            return (
-                "This turn requires retrieval, but no evidence was retrieved. "
-                "Use an appropriate search tool now. Then answer from its evidence."
-            )
-        if invalid_ids:
-            return (
-                "Citation validation failed because these evidence IDs do not exist: "
-                f"{', '.join(invalid_ids)}. Rewrite the answer using only exact IDs from tool results."
-            )
-        if unsupported_claims:
-            return (
-                "Citation support validation failed for these claims: "
-                f"{' | '.join(unsupported_claims[:10])}. Return a complete replacement final "
-                "answer, not a patch, commentary, or explanation. Rewrite the listed claims to "
-                "match the cited evidence exactly, or remove them if evidence is insufficient."
-            )
-        if uncited_claims:
-            return (
-                "Citation coverage validation found factual claims without a nearby citation: "
-                f"{' | '.join(uncited_claims[:10])}. Return a complete replacement final answer, "
-                "not a patch, commentary, or explanation. Ensure every listed claim has an exact "
-                "evidence ID immediately after it, or remove unsupported details."
-            )
-        return (
-            "Evidence was retrieved but the final answer did not cite it. Rewrite the answer and "
-            "place [[cite:ev_id]] immediately after every supported factual claim."
-        )
 
     async def _emit(
         self,

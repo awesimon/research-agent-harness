@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -29,6 +32,7 @@ from app.models import (
     RunStartResponse,
     SessionSummary,
     ToolExecutionResult,
+    WorkspaceSummary,
 )
 from app.runtime import EventBroker, RunManager
 from app.tools.arxiv import ArxivSearchInput, ArxivSearchTool
@@ -38,6 +42,66 @@ from app.tools.openalex import OpenAlexSearchInput, OpenAlexSearchTool
 
 class LoadSkillInput(BaseModel):
     name: str = Field(description="Exact skill name from the available skills catalog")
+
+
+class WorkspaceCreateInput(BaseModel):
+    # SaaS clients create a project group by title. ``path`` remains available
+    # for the dormant local-workspace flow so it can be re-enabled later.
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    path: str | None = Field(default=None, min_length=1, max_length=4096)
+
+
+class WorkspaceRenameInput(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+
+
+class WorkspaceOrderInput(BaseModel):
+    workspace_ids: list[str]
+
+
+class SessionOrderInput(BaseModel):
+    session_ids: list[str]
+
+
+def _pick_native_directory() -> str | None:
+    """Open the host OS folder chooser without involving the browser sandbox."""
+    if sys.platform == "darwin":
+        result = subprocess.run(
+            [
+                "osascript",
+                "-e",
+                'set selectedFolder to choose folder with prompt "Select Workspace Directory"',
+                "-e",
+                "POSIX path of selectedFolder",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        if result.returncode == 0:
+            return result.stdout.rstrip("\r\n") or None
+        if result.returncode == 1 and ("User canceled" in result.stderr or "-128" in result.stderr):
+            return None
+        raise RuntimeError(result.stderr.strip() or "macOS directory picker failed")
+    if sys.platform.startswith("linux"):
+        for command in ("zenity", "kdialog"):
+            executable = shutil.which(command)
+            if executable is None:
+                continue
+            args = (
+                [executable, "--file-selection", "--directory", "--title=Select Workspace Directory"]
+                if command == "zenity"
+                else [executable, "--getexistingdirectory", ".", "--title", "Select Workspace Directory"]
+            )
+            result = subprocess.run(args, capture_output=True, text=True, timeout=300, check=False)
+            if result.returncode == 0:
+                return result.stdout.rstrip("\r\n") or None
+            if result.returncode == 1:
+                return None
+            raise RuntimeError(result.stderr.strip() or f"{command} directory picker failed")
+        raise RuntimeError("No supported directory picker found (install zenity or kdialog)")
+    raise RuntimeError(f"Native directory picker is unsupported on {sys.platform}")
 
 
 def create_app(
@@ -271,6 +335,96 @@ def create_app(
         limit: int = Query(default=50, ge=1, le=200),
     ) -> list[SessionSummary]:
         return store.list_sessions(user_id, limit)
+
+    @app.get("/api/workspaces", response_model=list[WorkspaceSummary])
+    async def list_workspaces(
+        user_id: str = Query(default="anonymous", min_length=1, max_length=200),
+    ) -> list[WorkspaceSummary]:
+        return store.list_workspaces(user_id)
+
+    @app.post("/api/workspaces")
+    async def create_workspace(
+        request: WorkspaceCreateInput,
+        user_id: str = Query(default="anonymous", min_length=1, max_length=200),
+    ) -> dict[str, Any]:
+        if request.title is not None:
+            title = request.title.strip()
+            if not title:
+                raise HTTPException(status_code=422, detail="Project name cannot be blank")
+            workspace, created = store.create_project_group(user_id=user_id, title=title)
+            return {"workspace": workspace.model_dump(mode="json"), "created": created}
+        if request.path is None:
+            raise HTTPException(status_code=422, detail="Either project title or workspace path is required")
+        try:
+            path = Path(request.path).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail="Workspace path does not exist") from exc
+        if not path.is_dir():
+            raise HTTPException(status_code=400, detail="Workspace path is not a directory")
+        workspace, created = store.create_workspace(
+            user_id=user_id,
+            path=str(path),
+            title=path.name or str(path),
+        )
+        return {"workspace": workspace.model_dump(mode="json"), "created": created}
+
+    @app.patch("/api/workspaces/{workspace_id}", response_model=WorkspaceSummary)
+    async def rename_workspace(
+        workspace_id: str,
+        request: WorkspaceRenameInput,
+        user_id: str = Query(default="anonymous", min_length=1, max_length=200),
+    ) -> WorkspaceSummary:
+        title = request.title.strip()
+        if not title:
+            raise HTTPException(status_code=422, detail="Workspace title cannot be blank")
+        try:
+            return store.rename_workspace(workspace_id=workspace_id, user_id=user_id, title=title)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.delete("/api/workspaces/{workspace_id}")
+    async def delete_workspace(
+        workspace_id: str,
+        user_id: str = Query(default="anonymous", min_length=1, max_length=200),
+    ) -> dict[str, bool]:
+        store.delete_workspace(workspace_id=workspace_id, user_id=user_id)
+        return {"deleted": True}
+
+    @app.put("/api/workspaces/order")
+    async def reorder_workspaces(
+        request: WorkspaceOrderInput,
+        user_id: str = Query(default="anonymous", min_length=1, max_length=200),
+    ) -> dict[str, list[str]]:
+        try:
+            ids = store.reorder_workspaces(user_id=user_id, workspace_ids=request.workspace_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"workspace_ids": ids}
+
+    @app.put(
+        "/api/workspaces/{workspace_id}/sessions/order",
+        response_model=WorkspaceSummary,
+    )
+    async def reorder_workspace_sessions(
+        workspace_id: str,
+        request: SessionOrderInput,
+        user_id: str = Query(default="anonymous", min_length=1, max_length=200),
+    ) -> WorkspaceSummary:
+        try:
+            return store.reorder_workspace_sessions(
+                workspace_id=workspace_id,
+                user_id=user_id,
+                session_ids=request.session_ids,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/workspaces/pick-directory")
+    async def pick_workspace_directory() -> dict[str, str | None]:
+        try:
+            return {"path": await asyncio.to_thread(_pick_native_directory)}
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.get("/api/sessions/{session_id}/events")
     async def session_events(

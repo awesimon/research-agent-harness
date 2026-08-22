@@ -60,11 +60,12 @@ class RunManager:
     def start(self, request: ChatRequest) -> RunStartResponse:
         session_id = request.session_id or f"ses_{uuid4().hex}"
         run_id = f"run_{uuid4().hex}"
-        self.store.create_run(
+        run = self.store.create_run(
             run_id=run_id,
             session_id=session_id,
             user_id=request.user_id,
             message=request.message,
+            workspace_id=request.workspace_id,
         )
         queued = HarnessEvent(
             thread_id=session_id,
@@ -88,6 +89,7 @@ class RunManager:
             run_id=run_id,
             session_id=session_id,
             user_id=request.user_id,
+            turn_index=run.turn_index,
             status="queued",
         )
 

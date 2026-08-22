@@ -4,6 +4,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from app.db import SQLiteStore
+from app.harness.citations import CITATION_START, citation_marker
 from app.harness.context import ContextCompiler
 from app.harness.loop import AgentHarness
 from app.harness.skills import SkillManager
@@ -36,7 +37,10 @@ class FakeLLM:
                 usage={"input_tokens": 10, "output_tokens": 5},
             )
         return LLMResponse(
-            content="The evaluation improved accuracy by 18%. [[cite:ev_demo]]",
+            content=(
+                "The evaluation improved accuracy by 18%. "
+                + citation_marker("turn0block0")
+            ),
             stop_reason="end_turn",
             usage={"input_tokens": 20, "output_tokens": 8},
         )
@@ -130,9 +134,11 @@ class ModeAwareLLM:
         self.calls = 0
         self.first_system_prompt = ""
         self.first_tool_names: set[str] = set()
+        self.thinking_flags: list[bool] = []
 
-    async def complete(self, messages, tools):
+    async def complete(self, messages, tools, *, thinking=False):
         self.calls += 1
+        self.thinking_flags.append(thinking)
         if self.calls == 1:
             self.first_system_prompt = messages[0].content
             self.first_tool_names = {tool.name for tool in tools}
@@ -146,7 +152,10 @@ class ModeAwareLLM:
                 ]
             )
         return LLMResponse(
-            content="The evaluation improved accuracy by 18%. [[cite:ev_demo]]"
+            content=(
+                "The evaluation improved accuracy by 18%. "
+                + citation_marker("turn0block0")
+            )
         )
 
 
@@ -189,7 +198,8 @@ def test_agent_loop_persists_evidence_events_and_answer(tmp_path: Path) -> None:
     result = asyncio.run(harness.run("What changed?", thread_id="thread-1"))
 
     assert result.validation.valid
-    assert result.answer.endswith("{{cite:cit_001}}")
+    assert result.content[0].text == "The evaluation improved accuracy by 18%."
+    assert result.content[0].annotations[0].url == "https://example.test/evidence"
     assert result.usage == {"input_tokens": 30, "output_tokens": 13}
     assert store.get_evidence(["ev_demo"])["ev_demo"].title == "Test Evidence"
     event_types = [event["type"] for event in store.list_events("thread-1")]
@@ -211,6 +221,13 @@ def test_agent_loop_persists_evidence_events_and_answer(tmp_path: Path) -> None:
     assert tool_result["payload"]["turn"] == 1
     assert "EVIDENCE_ID: ev_demo" in tool_result["payload"]["content"]
     assert tool_result["payload"]["metadata"]["duration_ms"] >= 0
+    answer_completed = next(
+        event for event in store.list_events("thread-1") if event["type"] == "answer_completed"
+    )
+    assert answer_completed["payload"]["turn"] == result.turns
+    assert answer_completed["payload"]["content"][0]["type"] == "output_text"
+    assert answer_completed["payload"]["content"][0]["annotations"][0]["type"] == "url_citation"
+    assert CITATION_START not in answer_completed["payload"]["content"][0]["text"]
     store.close()
 
 
@@ -238,7 +255,7 @@ def test_direct_route_withholds_tools_even_from_a_tool_hungry_model(tmp_path: Pa
 
     assert llm.tools_seen == []
     assert result.turns == 1
-    assert result.answer == "事件溯源把状态变化记录为不可变事件序列。"
+    assert result.content[0].text == "事件溯源把状态变化记录为不可变事件序列。"
     assert result.validation.valid
     assert not result.validation.warnings
     events = store.list_events("direct")
@@ -281,6 +298,7 @@ def test_research_and_thinking_modes_change_run_policy(tmp_path: Path) -> None:
     assert llm.first_tool_names == {"demo_search"}
     assert "Deep research mode is enabled" in llm.first_system_prompt
     assert "Deep thinking mode is enabled" in llm.first_system_prompt
+    assert llm.thinking_flags == [True, True]
     started = store.list_events("modes")[0]
     assert started["payload"] == {
         "user_id": "anonymous",
@@ -363,13 +381,63 @@ def test_turn_budget_reserves_a_final_answer_instead_of_failing(tmp_path: Path) 
 
     assert result.turns == 3
     assert not llm.final_turn_had_tools
-    assert result.validation.valid
-    assert result.citations[0].evidence_ids == ["ev_demo"]
-    assert "{{cite:cit_001}}" in result.answer
+    assert not result.validation.valid
+    assert result.citations == []
+    assert result.content[0].text == "I did not finish the sourced answer."
     assert any("Execution budget reached" in item for item in result.validation.warnings)
     event_types = [event["type"] for event in store.list_events("budget")]
     assert "run_failed" not in event_types
     assert event_types[-1] == "run_completed"
+    store.close()
+
+
+def test_invalid_final_answer_is_returned_without_a_review_pass(tmp_path: Path) -> None:
+    class UncitedAnswerLLM:
+        def __init__(self):
+            self.calls = 0
+
+        async def complete(self, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="single_search",
+                            name="demo_search",
+                            arguments={"query": "agentic rag"},
+                        )
+                    ]
+                )
+            return LLMResponse(content="The evaluation improved accuracy by 18%.")
+
+    store = SQLiteStore(tmp_path / "no-review.db")
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            name="demo_search",
+            description="Search demo evidence",
+            input_model=SearchInput,
+            handler=demo_search,
+        )
+    )
+    llm = UncitedAnswerLLM()
+    harness = AgentHarness(
+        llm=llm,
+        tools=tools,
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+    )
+
+    result = asyncio.run(harness.run("What changed?", thread_id="no-review"))
+
+    assert llm.calls == 2
+    assert result.turns == 2
+    assert result.content[0].text == "The evaluation improved accuracy by 18%."
+    assert not result.validation.valid
+    assert result.citations == []
+    assert [
+        event["type"] for event in store.list_events("no-review")
+    ].count("llm_message") == 2
     store.close()
 
 
@@ -397,7 +465,7 @@ def test_tool_budget_forces_graceful_finalization(tmp_path: Path) -> None:
 
     assert result.turns == 2
     assert not result.validation.valid
-    assert "没有取得足够的可引用证据" in result.answer
+    assert "没有取得足够的可引用证据" in result.content[0].text
     events = store.list_events("tool-budget")
     assert "run_failed" not in [event["type"] for event in events]
     rejected = [

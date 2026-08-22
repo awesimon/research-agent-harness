@@ -19,12 +19,16 @@ class LLMClient(Protocol):
         self,
         messages: list[ChatMessage],
         tools: list[ToolInfo],
+        *,
+        thinking: bool = False,
     ) -> LLMResponse: ...
 
     def stream(
         self,
         messages: list[ChatMessage],
         tools: list[ToolInfo],
+        *,
+        thinking: bool = False,
     ) -> AsyncIterator[LLMStreamChunk]: ...
 
 
@@ -58,37 +62,44 @@ class CompatibleLLMClient:
         self,
         messages: list[ChatMessage],
         tools: list[ToolInfo],
+        *,
+        thinking: bool = False,
     ) -> LLMResponse:
         if not self.api_key:
             raise LLMError("LLM_API_KEY is not configured")
         if self.api_style == "anthropic":
-            return await self._complete_anthropic(messages, tools)
-        return await self._complete_openai(messages, tools)
+            return await self._complete_anthropic(messages, tools, thinking=thinking)
+        return await self._complete_openai(messages, tools, thinking=thinking)
 
     async def stream(
         self,
         messages: list[ChatMessage],
         tools: list[ToolInfo],
+        *,
+        thinking: bool = False,
     ) -> AsyncIterator[LLMStreamChunk]:
         if not self.api_key:
             raise LLMError("LLM_API_KEY is not configured")
         if self.api_style == "anthropic":
-            async for chunk in self._stream_anthropic(messages, tools):
+            async for chunk in self._stream_anthropic(messages, tools, thinking=thinking):
                 yield chunk
             return
-        async for chunk in self._stream_openai(messages, tools):
+        async for chunk in self._stream_openai(messages, tools, thinking=thinking):
             yield chunk
 
     async def _complete_anthropic(
         self,
         messages: list[ChatMessage],
         tools: list[ToolInfo],
+        *,
+        thinking: bool,
     ) -> LLMResponse:
         system = "\n\n".join(message.content for message in messages if message.role == "system")
         payload: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.max_tokens,
             "messages": self._anthropic_messages(messages),
+            "thinking": {"type": "enabled" if thinking else "disabled"},
         }
         if system:
             payload["system"] = system
@@ -136,10 +147,13 @@ class CompatibleLLMClient:
         self,
         messages: list[ChatMessage],
         tools: list[ToolInfo],
+        *,
+        thinking: bool,
     ) -> LLMResponse:
         request: dict[str, Any] = {
             "model": self.model,
             "messages": [self._openai_message(message) for message in messages],
+            "extra_body": {"thinking": {"type": "enabled" if thinking else "disabled"}},
         }
         if tools:
             request["tools"] = self._openai_tools(tools)
@@ -179,12 +193,15 @@ class CompatibleLLMClient:
         self,
         messages: list[ChatMessage],
         tools: list[ToolInfo],
+        *,
+        thinking: bool,
     ) -> AsyncIterator[LLMStreamChunk]:
         request: dict[str, Any] = {
             "model": self.model,
             "messages": [self._openai_message(message) for message in messages],
             "stream": True,
             "stream_options": {"include_usage": True},
+            "extra_body": {"thinking": {"type": "enabled" if thinking else "disabled"}},
         }
         if tools:
             request["tools"] = self._openai_tools(tools)
@@ -256,6 +273,8 @@ class CompatibleLLMClient:
         self,
         messages: list[ChatMessage],
         tools: list[ToolInfo],
+        *,
+        thinking: bool,
     ) -> AsyncIterator[LLMStreamChunk]:
         system = "\n\n".join(message.content for message in messages if message.role == "system")
         payload: dict[str, Any] = {
@@ -263,6 +282,7 @@ class CompatibleLLMClient:
             "max_tokens": self.max_tokens,
             "messages": self._anthropic_messages(messages),
             "stream": True,
+            "thinking": {"type": "enabled" if thinking else "disabled"},
         }
         if system:
             payload["system"] = system

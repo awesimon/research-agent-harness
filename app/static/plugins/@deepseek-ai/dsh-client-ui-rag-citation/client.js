@@ -106,7 +106,7 @@ window.__ModuleLoader__.load({
 		}
 		//#endregion
 		//#region \0dsh-css:/Users/simon/Desktop/中日友好/dsh-harness-ui/packages/integration/ui-rag-citation/src/client/Citation.module.css.mjs
-		const css = ".E9UxZW_pill{box-sizing:border-box;background:var(--dsw-alias-fill-tsp-gray-main);max-width:150px;height:24px;color:var(--dsw-alias-label-secondary);text-overflow:ellipsis;white-space:nowrap;border-radius:12px;justify-content:center;align-items:center;padding:0 9px;font-size:12px;font-weight:400;line-height:24px;text-decoration:none;display:inline-flex;overflow:hidden}.E9UxZW_pill:hover,.E9UxZW_pill:focus{color:var(--dsw-alias-label-primary);outline:none;text-decoration:none}.E9UxZW_pill:focus-visible{box-shadow:0 0 0 2px var(--dsw-alias-state-business-primary)}.E9UxZW_card{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);width:min(380px,100vw - 16px);padding:0;overflow:hidden}.E9UxZW_preview{box-sizing:border-box;width:100%;color:var(--dsw-alias-label-primary);flex-direction:column;gap:7px;padding:14px 16px;text-decoration:none;display:flex}.E9UxZW_preview:hover,.E9UxZW_preview:focus-visible{background:var(--dsw-alias-fill-tsp-gray-main);outline:none}.E9UxZW_source{color:var(--dsw-alias-label-secondary);align-items:center;gap:7px;font-size:13px;line-height:18px;display:flex}.E9UxZW_dot{background:var(--dsw-alias-state-business-primary);border-radius:50%;flex:none;width:8px;height:8px}.E9UxZW_title{color:var(--dsw-alias-label-primary);-webkit-line-clamp:2;-webkit-box-orient:vertical;font-size:14px;font-weight:500;line-height:20px;display:-webkit-box;overflow:hidden}.E9UxZW_url{color:var(--dsw-alias-label-tertiary);text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:18px;overflow:hidden}";
+		const css = ".E9UxZW_pill{box-sizing:border-box;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-fill-tsp-gray-main));max-width:190px;height:26px;color:var(--dsw-alias-label-secondary);vertical-align:baseline;text-overflow:ellipsis;white-space:nowrap;border-radius:8px;align-items:center;gap:5px;margin:0 2px;padding:0 8px 0 4px;font-size:12px;font-weight:500;line-height:24px;text-decoration:none;transition:border-color .14s,background .14s,color .14s,box-shadow .14s,transform .14s;display:inline-flex;overflow:hidden;box-shadow:0 1px 1px #0000000a}.E9UxZW_pill:hover,.E9UxZW_pill:focus{border-color:var(--dsw-alias-state-business-primary);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);outline:none;text-decoration:none;transform:translateY(-1px);box-shadow:0 3px 10px #0000001a}.E9UxZW_pill:focus-visible{box-shadow:0 0 0 2px var(--dsw-alias-state-business-primary), 0 3px 10px #0000001a}.E9UxZW_siteLogo{background:var(--dsw-alias-fill-tsp-blue-main,#e8f1ff);border-radius:5px;flex:none;justify-content:center;align-items:center;width:17px;height:17px;display:inline-flex;position:relative;overflow:hidden}.E9UxZW_siteLogoFallback{color:var(--dsw-alias-state-business-primary);font-size:10px;font-weight:700}.E9UxZW_siteLogoImage{background:var(--dsw-alias-bg-base);object-fit:contain;width:100%;height:100%;position:absolute;inset:0}.E9UxZW_siteLogoLarge{border-radius:7px;width:22px;height:22px}.E9UxZW_siteLogoLarge .E9UxZW_siteLogoFallback{font-size:11px}.E9UxZW_pillLabel{text-overflow:ellipsis;min-width:0;overflow:hidden}.E9UxZW_external{color:var(--dsw-alias-label-tertiary);flex:none;font-size:13px;line-height:1}.E9UxZW_card{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);width:min(380px,100vw - 16px);box-shadow:var(--dsw-shadow-lv3), 0 8px 24px #00000014;border-radius:14px;padding:0;overflow:hidden}.E9UxZW_preview{box-sizing:border-box;width:100%;color:var(--dsw-alias-label-primary);flex-direction:column;gap:7px;padding:15px 16px 13px;text-decoration:none;display:flex}.E9UxZW_preview:hover,.E9UxZW_preview:focus-visible{background:var(--dsw-alias-fill-tsp-gray-main);outline:none}.E9UxZW_source{color:var(--dsw-alias-label-secondary);align-items:center;gap:7px;font-size:13px;line-height:18px;display:flex}.E9UxZW_sourceMeta{color:var(--dsw-alias-label-tertiary);margin-left:auto;font-size:11px}.E9UxZW_title{color:var(--dsw-alias-label-primary);-webkit-line-clamp:2;-webkit-box-orient:vertical;font-size:14px;font-weight:500;line-height:20px;display:-webkit-box;overflow:hidden}.E9UxZW_url{color:var(--dsw-alias-label-tertiary);text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:18px;overflow:hidden}.E9UxZW_openHint{color:var(--dsw-alias-state-business-primary);align-items:center;gap:4px;margin-top:2px;font-size:12px;font-weight:500;line-height:18px;display:flex}";
 		const tagId = "@deepseek-ai/dsh-client-ui-rag-citation/Citation.module.css";
 		if (typeof document !== "undefined" && document.querySelector("style[data-plugin-css=" + JSON.stringify(tagId) + "]") === null) {
 			const tag = document.createElement("style");
@@ -117,10 +117,17 @@ window.__ModuleLoader__.load({
 		}
 		var Citation_module_css_default = {
 			"card": "E9UxZW_card",
-			"dot": "E9UxZW_dot",
+			"external": "E9UxZW_external",
+			"openHint": "E9UxZW_openHint",
 			"pill": "E9UxZW_pill",
+			"pillLabel": "E9UxZW_pillLabel",
 			"preview": "E9UxZW_preview",
+			"siteLogo": "E9UxZW_siteLogo",
+			"siteLogoFallback": "E9UxZW_siteLogoFallback",
+			"siteLogoImage": "E9UxZW_siteLogoImage",
+			"siteLogoLarge": "E9UxZW_siteLogoLarge",
 			"source": "E9UxZW_source",
+			"sourceMeta": "E9UxZW_sourceMeta",
 			"title": "E9UxZW_title",
 			"url": "E9UxZW_url"
 		};
@@ -147,6 +154,30 @@ window.__ModuleLoader__.load({
 			const path = `${parsed.pathname}${parsed.search}`;
 			return path === "/" ? parsed.hostname : `${parsed.hostname}${path}`;
 		}
+		function faviconUrl(href) {
+			return new URL("/favicon.ico", new URL(href).origin).href;
+		}
+		/** Use source-owned favicon metadata without extending OpenAI's citation schema. */
+		function SiteLogo({ href, large = false, source }) {
+			return (0, react_jsx_runtime.jsxs)("span", {
+				className: large ? `${Citation_module_css_default.siteLogo} ${Citation_module_css_default.siteLogoLarge}` : Citation_module_css_default.siteLogo,
+				"aria-hidden": "true",
+				children: [(0, react_jsx_runtime.jsx)("span", {
+					className: Citation_module_css_default.siteLogoFallback,
+					children: source.slice(0, 1).toUpperCase()
+				}), (0, react_jsx_runtime.jsx)("img", {
+					className: Citation_module_css_default.siteLogoImage,
+					src: faviconUrl(href),
+					alt: "",
+					loading: "lazy",
+					decoding: "async",
+					referrerPolicy: "no-referrer",
+					onError: (event) => {
+						event.currentTarget.remove();
+					}
+				})]
+			});
+		}
 		/** Render one validated OpenAI URL citation as a source pill and linked preview. */
 		function Citation({ annotation, displayIndex, href }) {
 			const source = sourceName(href);
@@ -155,13 +186,27 @@ window.__ModuleLoader__.load({
 				placement: "below",
 				openDelayMs: 240,
 				cardClassName: Citation_module_css_default.card,
-				anchor: (0, react_jsx_runtime.jsx)("a", {
+				anchor: (0, react_jsx_runtime.jsxs)("a", {
 					className: Citation_module_css_default.pill,
 					href,
 					target: "_blank",
 					rel: "noopener noreferrer",
 					"aria-label": `Source ${String(displayIndex)}: ${annotation.title}`,
-					children: source
+					children: [
+						(0, react_jsx_runtime.jsx)(SiteLogo, {
+							href,
+							source
+						}),
+						(0, react_jsx_runtime.jsx)("span", {
+							className: Citation_module_css_default.pillLabel,
+							children: source
+						}),
+						(0, react_jsx_runtime.jsx)("span", {
+							className: Citation_module_css_default.external,
+							"aria-hidden": "true",
+							children: "↗"
+						})
+					]
 				}),
 				content: (0, react_jsx_runtime.jsxs)("a", {
 					className: Citation_module_css_default.preview,
@@ -172,10 +217,18 @@ window.__ModuleLoader__.load({
 					children: [
 						(0, react_jsx_runtime.jsxs)("span", {
 							className: Citation_module_css_default.source,
-							children: [(0, react_jsx_runtime.jsx)("span", {
-								className: Citation_module_css_default.dot,
-								"aria-hidden": "true"
-							}), source]
+							children: [
+								(0, react_jsx_runtime.jsx)(SiteLogo, {
+									href,
+									source,
+									large: true
+								}),
+								(0, react_jsx_runtime.jsx)("span", { children: source }),
+								(0, react_jsx_runtime.jsxs)("span", {
+									className: Citation_module_css_default.sourceMeta,
+									children: ["引用 ", displayIndex]
+								})
+							]
 						}),
 						(0, react_jsx_runtime.jsx)("span", {
 							className: Citation_module_css_default.title,
@@ -184,6 +237,13 @@ window.__ModuleLoader__.load({
 						(0, react_jsx_runtime.jsx)("span", {
 							className: Citation_module_css_default.url,
 							children: previewUrl(href)
+						}),
+						(0, react_jsx_runtime.jsxs)("span", {
+							className: Citation_module_css_default.openHint,
+							children: ["打开来源 ", (0, react_jsx_runtime.jsx)("span", {
+								"aria-hidden": "true",
+								children: "↗"
+							})]
 						})
 					]
 				})

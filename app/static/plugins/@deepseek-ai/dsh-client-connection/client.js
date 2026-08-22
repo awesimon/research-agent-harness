@@ -10199,6 +10199,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			running = /* @__PURE__ */ new Map();
 			activeRuns = /* @__PURE__ */ new Map();
 			blankSessions = /* @__PURE__ */ new Map();
+			materializingSessions = /* @__PURE__ */ new Set();
 			model = "agentic-rag";
 			doFetch(input, init) {
 				return globalThis.fetch(input, init);
@@ -10352,28 +10353,40 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 						} });
 						case "session.prompt": {
 							const sessionId = asString(args.sessionId);
+							const materializingBlank = this.blankSessions.has(sessionId);
 							const preferences = runPreferences();
 							const message = (Array.isArray(args.content) ? args.content : []).map((part) => {
 								const row = asRecord(part);
 								return row.type === "text" ? asString(row.text) : "";
 							}).filter(Boolean).join("\n");
-							const receipt = await this.json("/api/runs", {
-								method: "POST",
-								headers: { "content-type": "application/json" },
-								body: JSON.stringify({
-									message,
-									user_id: this.userId(),
-									session_id: sessionId,
-									...this.blankSessions.get(sessionId) == null ? {} : { workspace_id: this.blankSessions.get(sessionId) },
-									require_sources: true,
-									retrieval_mode: preferences.runMode === "research" ? "always" : "auto",
-									response_mode: preferences.runMode === "research" ? "research" : "concise",
-									run_mode: preferences.runMode,
-									thinking_mode: preferences.thinkingMode
-								})
-							});
+							if (materializingBlank) this.materializingSessions.add(sessionId);
+							let receipt;
+							try {
+								receipt = await this.json("/api/runs", {
+									method: "POST",
+									headers: { "content-type": "application/json" },
+									body: JSON.stringify({
+										message,
+										user_id: this.userId(),
+										session_id: sessionId,
+										...this.blankSessions.get(sessionId) == null ? {} : { workspace_id: this.blankSessions.get(sessionId) },
+										require_sources: true,
+										retrieval_mode: preferences.runMode === "research" ? "always" : "auto",
+										response_mode: preferences.runMode === "research" ? "research" : "concise",
+										run_mode: preferences.runMode,
+										thinking_mode: preferences.thinkingMode
+									})
+								});
+							} catch (error) {
+								this.materializingSessions.delete(sessionId);
+								throw error;
+							}
 							this.activeRuns.set(receipt.session_id, receipt.run_id);
 							this.running.set(receipt.session_id, true);
+							if (materializingBlank && receipt.session_id !== sessionId) {
+								this.materializingSessions.delete(sessionId);
+								this.materializingSessions.add(receipt.session_id);
+							}
 							this.blankSessions.delete(receipt.session_id);
 							return this.ok({ accepted: true });
 						}
@@ -10472,7 +10485,8 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 						const summariesById = new Map(sessions.map((summary) => [summary.session_id, summary]));
 						for (const summary of sessions) {
 							if (cursors.has(summary.session_id)) continue;
-							cursors.set(summary.session_id, summary.last_event_seq);
+							const replayMaterializedSession = this.materializingSessions.delete(summary.session_id);
+							cursors.set(summary.session_id, replayMaterializedSession ? 0 : summary.last_event_seq);
 							if (summary.running) yield {
 								rpcId: this.mintRpcId(),
 								payload: {
@@ -10717,7 +10731,8 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 									inputTokens: asNumber(asRecord(data.usage).input_tokens, 0),
 									outputTokens: asNumber(asRecord(data.usage).output_tokens, 0)
 								}
-							}
+							},
+							surfaceOp: "append"
 						});
 						secondary = sessionEvent({
 							type: "step/end",

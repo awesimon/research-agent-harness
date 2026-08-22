@@ -9889,13 +9889,19 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 					const workspace = this.list.getSnapshot();
 					if (!workspace.baselinesReady) return;
 					const current = this.sessions.list.getSnapshot().current;
+					const saasProjectMode = globalThis.__PYTHON_HARNESS__ === true;
 					const target = workspace.recentWorkspaceId;
-					if (current !== void 0 || target === void 0) {
+					if (current !== void 0) {
 						state = "done";
 						return;
 					}
 					state = "connecting";
-					this.connectWorkspace(target).then((sessionId) => {
+					const selection = saasProjectMode ? this.resolveRecentSession() : target === void 0 ? void 0 : this.connectWorkspace(target);
+					if (selection === void 0) {
+						state = "done";
+						return;
+					}
+					Promise.resolve(selection).then((sessionId) => {
 						if (disposed) return;
 						if (this.sessions.list.getSnapshot().current === void 0) this.sessions.open(sessionId);
 						state = "done";
@@ -9923,6 +9929,10 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			* @param workspaceId - explicit target Workspace for scoped actions.
 			*/
 			startSession(workspaceId) {
+				if (workspaceId === void 0 && globalThis.__PYTHON_HARNESS__ === true) {
+					this.startRecentSession();
+					return;
+				}
 				const workspace = this.list.getSnapshot();
 				const current = this.sessions.list.getSnapshot().current;
 				const currentWorkspaceId = current === void 0 ? void 0 : workspace.items.find((item) => item.sessionIds.includes(current))?.workspaceId;
@@ -9939,20 +9949,26 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			}
 			/** Open or create the unassociated blank session used by the SaaS Recent group. */
 			startRecentSession() {
-				const workspace = this.list.getSnapshot();
-				const sessions = this.sessions.list.getSnapshot();
-				if (workspace.baselinesReady) {
-					const grouped = new Set(workspace.items.flatMap((item) => item.sessionIds));
-					for (const id of sessions.ids) if (sessions.byId[id]?.blank === true && !grouped.has(id) && !workspace.archivedSessionIds.includes(id)) {
-						this.sessions.open(id);
-						return;
-					}
+				const selection = this.resolveRecentSession();
+				if (typeof selection === "string") {
+					this.sessions.open(selection);
+					return;
 				}
-				this.sessions.create({}).then((sessionId) => {
+				selection.then((sessionId) => {
 					this.sessions.open(sessionId);
 				}, (reason) => {
 					console.warn("new recent session failed:", reason);
 				});
+			}
+			/** Resolve the reusable unassociated blank session behind the SaaS home flow. */
+			resolveRecentSession() {
+				const workspace = this.list.getSnapshot();
+				const sessions = this.sessions.list.getSnapshot();
+				if (workspace.baselinesReady) {
+					const grouped = new Set(workspace.items.flatMap((item) => item.sessionIds));
+					for (const id of sessions.ids) if (sessions.byId[id]?.blank === true && !grouped.has(id) && !workspace.archivedSessionIds.includes(id)) return id;
+				}
+				return this.sessions.create({});
 			}
 			/**
 			* Register an existing path as a Workspace.

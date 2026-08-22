@@ -276,11 +276,9 @@ window.__ModuleLoader__.load({
 				zh,
 				en
 			}), "ui-sidebar: dictionaries");
-			const saasProjectMode = globalThis.__PYTHON_HARNESS__ === true;
 			const injectProps = () => ({
 				startSession: (workspaceId) => {
-					if (workspaceId === void 0 && saasProjectMode) ctx.workspaces.startRecentSession();
-					else ctx.workspaces.startSession(workspaceId);
+					ctx.workspaces.startSession(workspaceId);
 				},
 				toggleSidebar: () => {
 					ctx.layout.toggleSidebar();

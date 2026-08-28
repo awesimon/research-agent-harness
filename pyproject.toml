@@ -14,6 +14,7 @@ dependencies = [
   "httpx>=0.27,<1",
   "openai>=1.99,<3",
   "pydantic>=2.9,<3",
+  "python-multipart>=0.0.9,<1",
   "PyYAML>=6,<7",
   "uvicorn[standard]>=0.30,<1",
 ]

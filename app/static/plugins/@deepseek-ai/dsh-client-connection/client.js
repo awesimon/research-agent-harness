@@ -10159,16 +10159,25 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 		function sessionEvent(value) {
 			return value;
 		}
+		function projectUrlCitation(value) {
+			const row = asRecord(value);
+			if (asString(row.type) !== "url_citation") return void 0;
+			const startIndex = asNumber(row.start_index, -1);
+			const endIndex = asNumber(row.end_index, -1);
+			const url = asString(row.url);
+			if (!Number.isInteger(startIndex) || !Number.isInteger(endIndex) || startIndex < 0 || endIndex < startIndex || url === "") return void 0;
+			return {
+				type: "url_citation",
+				start_index: startIndex,
+				end_index: endIndex,
+				url,
+				title: asString(row.title)
+			};
+		}
 		function projectOutputText(data) {
 			const output = asRecord((Array.isArray(data.content) ? data.content : []).find((item) => asString(asRecord(item).type) === "output_text"));
 			const text = asString(output.text);
-			const annotations = (Array.isArray(output.annotations) ? output.annotations : []).map(asRecord).filter((row) => asString(row.type) === "url_citation").map((row) => ({
-				type: "url_citation",
-				start_index: Math.max(0, asNumber(row.start_index, 0)),
-				end_index: Math.max(0, asNumber(row.end_index, 0)),
-				url: asString(row.url),
-				title: asString(row.title)
-			})).filter((annotation) => annotation.url !== "" && annotation.end_index >= annotation.start_index);
+			const annotations = (Array.isArray(output.annotations) ? output.annotations : []).map(projectUrlCitation).filter((annotation) => annotation !== void 0);
 			return {
 				type: "text",
 				text,
@@ -10185,6 +10194,9 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			activeRuns = /* @__PURE__ */ new Map();
 			blankSessions = /* @__PURE__ */ new Map();
 			materializingSessions = /* @__PURE__ */ new Set();
+			liveRuns = /* @__PURE__ */ new Map();
+			claimedSourceEvents = /* @__PURE__ */ new Set();
+			liveEventQueue = [];
 			model = "agentic-rag";
 			doFetch(input, init) {
 				return globalThis.fetch(input, init);
@@ -10345,34 +10357,19 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 								return row.type === "text" ? asString(row.text) : "";
 							}).filter(Boolean).join("\n");
 							if (materializingBlank) this.materializingSessions.add(sessionId);
-							let receipt;
 							try {
-								receipt = await this.json("/api/runs", {
-									method: "POST",
-									headers: { "content-type": "application/json" },
-									body: JSON.stringify({
-										message,
-										user_id: this.userId(),
-										session_id: sessionId,
-										...this.blankSessions.get(sessionId) == null ? {} : { workspace_id: this.blankSessions.get(sessionId) },
-										require_sources: true,
-										retrieval_mode: preferences.runMode === "research" ? "always" : "auto",
-										response_mode: preferences.runMode === "research" ? "research" : "concise",
-										run_mode: preferences.runMode,
-										thinking_mode: preferences.thinkingMode
-									})
+								await this.startLiveRun({
+									message,
+									sessionId,
+									workspaceId: this.blankSessions.get(sessionId),
+									runMode: preferences.runMode,
+									thinkingMode: preferences.thinkingMode
 								});
 							} catch (error) {
 								this.materializingSessions.delete(sessionId);
 								throw error;
 							}
-							this.activeRuns.set(receipt.session_id, receipt.run_id);
-							this.running.set(receipt.session_id, true);
-							if (materializingBlank && receipt.session_id !== sessionId) {
-								this.materializingSessions.delete(sessionId);
-								this.materializingSessions.add(receipt.session_id);
-							}
-							this.blankSessions.delete(receipt.session_id);
+							this.blankSessions.delete(sessionId);
 							return this.ok({ accepted: true });
 						}
 						case "session.cancel": {
@@ -10461,10 +10458,283 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 					};
 				}
 			}
+			async startLiveRun(input) {
+				const response = await this.doFetch(new URL("/api/chat/stream", this.resolveBase()), {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						accept: "text/event-stream"
+					},
+					body: JSON.stringify({
+						threadId: input.sessionId,
+						message: input.message,
+						metadata: { user_id: this.userId() },
+						...input.workspaceId == null ? {} : { workspace_id: input.workspaceId },
+						require_sources: true,
+						retrieval_mode: input.runMode === "research" ? "always" : "auto",
+						response_mode: input.runMode === "research" ? "research" : "concise",
+						run_mode: input.runMode,
+						thinking_mode: input.thinkingMode,
+						knowledgeBaseIds: (() => {
+							try {
+								const parsed = JSON.parse(globalThis.localStorage?.getItem("rag-harness-knowledge-base-selection") || "[]");
+								return Array.isArray(parsed) ? parsed.filter((value) => typeof value === "string") : [];
+							} catch {
+								return [];
+							}
+						})()
+					})
+				});
+				if (!response.ok) {
+					const body = await response.json().catch(() => ({}));
+					throw new Error(body.detail ?? `Python Harness HTTP ${String(response.status)}`);
+				}
+				if (response.body === null) throw new Error("Python Harness returned an empty AG-UI stream");
+				const reader = response.body.getReader();
+				const state = {
+					controller: new AbortController(),
+					messageId: null,
+					text: "",
+					toolCalls: /* @__PURE__ */ new Map()
+				};
+				this.consumeAguiStream(input.sessionId, reader, state);
+			}
+			async consumeAguiStream(fallbackSessionId, reader, state) {
+				const decoder = new TextDecoder();
+				let buffer = "";
+				let current = {
+					id: "",
+					event: "",
+					data: []
+				};
+				let sessionId = fallbackSessionId;
+				let runId = null;
+				const flush = async () => {
+					if (current.data.length === 0) {
+						current = {
+							id: "",
+							event: "",
+							data: []
+						};
+						return;
+					}
+					const raw = current.data.join("\n");
+					const eventName = current.event;
+					const eventId = current.id;
+					current = {
+						id: "",
+						event: "",
+						data: []
+					};
+					let parsed;
+					try {
+						parsed = JSON.parse(raw);
+					} catch {
+						return;
+					}
+					runId = asString(parsed.runId) || runId;
+					sessionId = asString(parsed.threadId) || sessionId;
+					if (runId !== null) this.liveRuns.set(runId, state);
+					const projected = this.projectAguiEvent(parsed, eventName, eventId, state, sessionId, runId);
+					const durableSourceId = asString(parsed.eventId);
+					if (durableSourceId !== "") {
+						this.claimSourceEvent(`${sessionId}:harness-source:${durableSourceId}`);
+					}
+					for (const [projectedIndex, event] of projected.entries()) {
+						const frameSourceId = eventId || `${event.id}:${String(projectedIndex)}`;
+						const frameSourceKey = `${sessionId}:agui-frame:${frameSourceId}`;
+						if (frameSourceId !== "" && !this.claimSourceEvent(frameSourceKey)) continue;
+						this.observeRunState(event);
+						for (const cordisEvent of this.projectEvent(event)) this.emitLiveSessionEvent(sessionId, cordisEvent);
+					}
+					if (parsed.type === "RUN_FINISHED" || parsed.type === "RUN_ERROR") {
+						if (runId !== null) this.liveRuns.delete(runId);
+						state.controller.abort();
+					}
+				};
+				try {
+					while (true) {
+						const chunk = await reader.read();
+						if (chunk.done) break;
+						buffer += decoder.decode(chunk.value, { stream: true });
+						let boundary = buffer.indexOf("\n\n");
+						while (boundary !== -1) {
+							const record = buffer.slice(0, boundary);
+							buffer = buffer.slice(boundary + 2);
+							for (const line of record.split(/\r?\n/)) {
+								if (line === "" || line.startsWith(":")) continue;
+								if (line.startsWith("id:")) current.id = line.slice(3).trim();
+								else if (line.startsWith("event:")) current.event = line.slice(6).trim();
+								else if (line.startsWith("data:")) current.data.push(line.slice(5).trimStart());
+							}
+							await flush();
+							boundary = buffer.indexOf("\n\n");
+						}
+					}
+					buffer += decoder.decode();
+					if (buffer.trim() !== "") {
+						for (const line of buffer.split(/\r?\n/)) if (line.startsWith("id:")) current.id = line.slice(3).trim();
+						else if (line.startsWith("event:")) current.event = line.slice(6).trim();
+						else if (line.startsWith("data:")) current.data.push(line.slice(5).trimStart());
+						await flush();
+					}
+				} catch (error) {
+					if (!state.controller.signal.aborted) console.warn("[python-harness] AG-UI stream failed:", error);
+				} finally {
+					if (runId !== null) this.liveRuns.delete(runId);
+					state.controller.abort();
+				}
+			}
+			projectAguiEvent(event, _eventName, eventId, state, sessionId, runId) {
+				const sourceId = eventId || asString(event.eventId) || `agui-${event.type}-${String(event.seq ?? Date.now())}`;
+				const seq = asNumber(event.seq, 1);
+				const base = {
+					id: sourceId,
+					seq,
+					thread_id: sessionId,
+					session_id: sessionId,
+					run_id: (runId ?? asString(event.runId)) || "unknown-run",
+					created_at: (/* @__PURE__ */ new Date()).toISOString()
+				};
+				switch (event.type) {
+					case "CUSTOM": {
+						const name = asString(event.name);
+						const value = asRecord(event.value);
+						if (name === "run_queued") return [{
+							...base,
+							type: "run_queued",
+							payload: value
+						}];
+						if (name === "reasoning_delta") return [{
+							...base,
+							type: "reasoning_delta",
+							payload: value
+						}];
+						if (name === "tool_result") return [{
+							...base,
+							type: "tool_result",
+							payload: value
+						}];
+						return [{
+							...base,
+							type: name,
+							payload: value
+						}];
+					}
+					case "RUN_STARTED": return [{
+						...base,
+						type: "run_started",
+						payload: asRecord(event.input)
+					}];
+					case "TEXT_MESSAGE_START":
+						state.messageId = asString(event.messageId) || state.messageId;
+						return [];
+					case "TEXT_MESSAGE_CONTENT": {
+						const delta = asString(event.delta);
+						state.messageId = asString(event.messageId) || state.messageId;
+						state.text += delta;
+						return [{
+							...base,
+							type: "assistant_delta",
+							payload: {
+								message_id: state.messageId,
+								delta,
+								text: delta
+							}
+						}];
+					}
+					case "TEXT_MESSAGE_END": return [{
+						...base,
+						type: "answer_completed",
+						payload: {
+							answer_id: state.messageId,
+							content: [{
+								type: "output_text",
+								text: state.text
+							}]
+						}
+					}];
+					case "TOOL_CALL_START": {
+						const id = asString(event.toolCallId);
+						state.toolCalls.set(id, {
+							name: asString(event.toolCallName),
+							arguments: "",
+							eventId: sourceId,
+							seq
+						});
+						return [];
+					}
+					case "TOOL_CALL_ARGS": {
+						const id = asString(event.toolCallId);
+						const call = state.toolCalls.get(id);
+						if (call !== void 0) call.arguments += asString(event.delta);
+						return [];
+					}
+					case "TOOL_CALL_END": {
+						const id = asString(event.toolCallId);
+						const call = state.toolCalls.get(id);
+						if (call === void 0) return [];
+						state.toolCalls.delete(id);
+						let argumentsValue = {};
+						try {
+							argumentsValue = asRecord(JSON.parse(call.arguments));
+						} catch {}
+						return [{
+							...base,
+							id: call.eventId,
+							seq: call.seq,
+							type: "tool_call",
+							payload: {
+								tool_call_id: id,
+								tool: call.name,
+								arguments: argumentsValue
+							}
+						}];
+					}
+					case "RUN_FINISHED": return [{
+						...base,
+						type: "run_completed",
+						payload: asRecord(event.result)
+					}];
+					case "RUN_ERROR": return [{
+						...base,
+						type: "run_failed",
+						payload: {
+							message: asString(event.message) || "Run failed",
+							type: asString(event.code) || "run_failed",
+							...asRecord(event.details)
+						}
+					}];
+					default: return [];
+				}
+			}
+			claimSourceEvent(sourceKey) {
+				if (this.claimedSourceEvents.has(sourceKey)) return false;
+				this.claimedSourceEvents.add(sourceKey);
+				if (this.claimedSourceEvents.size > 2e4) {
+					const first = this.claimedSourceEvents.values().next().value;
+					if (typeof first === "string") this.claimedSourceEvents.delete(first);
+				}
+				return true;
+			}
+			emitLiveSessionEvent(sessionId, event) {
+				this.liveEventQueue.push({
+					rpcId: this.mintRpcId(),
+					payload: {
+						type: "session/event",
+						sessionId,
+						event
+					}
+				});
+			}
 			async *openMux(_payload, signal, onOpen) {
 				const cursors = /* @__PURE__ */ new Map();
 				onOpen?.();
 				while (!signal.aborted) {
+					while (this.liveEventQueue.length > 0) {
+						const frame = this.liveEventQueue.shift();
+						if (frame !== void 0) yield frame;
+					}
 					try {
 						const sessions = await this.sessionsList();
 						const summariesById = new Map(sessions.map((summary) => [summary.session_id, summary]));
@@ -10487,6 +10757,8 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							const events = await this.eventsList(sessionId, cursor);
 							for (const event of events) {
 								cursors.set(sessionId, harnessSeq(event));
+								const sourceKey = `${sessionId}:harness-source:${event.id}`;
+								if (!this.claimSourceEvent(sourceKey)) continue;
 								this.observeRunState(event);
 								for (const projected of this.projectEvent(event)) yield {
 									rpcId: this.mintRpcId(),
@@ -10675,6 +10947,26 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							}
 						});
 						break;
+					case "response.output_text.annotation.added": {
+						const annotation = projectUrlCitation(data.annotation);
+						if (annotation === void 0) break;
+						primary = sessionEvent({
+							type: "assistant/chunk",
+							seq,
+							time,
+							data: {
+								turn,
+								step,
+								chunk: {
+									type: "text-annotation-added",
+									index: 1,
+									annotationIndex: Math.max(0, asNumber(data.annotation_index, 0)),
+									annotation
+								}
+							}
+						});
+						break;
+					}
 					case "llm_message": {
 						const toolCalls = Array.isArray(data.tool_calls) ? data.tool_calls : [];
 						if (toolCalls.length === 0) break;

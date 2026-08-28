@@ -54,6 +54,13 @@ class Settings:
     ncbi_email: str
     ncbi_api_key: str | None
     arxiv_contact_email: str
+    knowledge_storage_path: Path = PROJECT_ROOT / "data" / "knowledge"
+    knowledge_max_file_size: int = 25 * 1024 * 1024
+    embedding_model: str = "local-hash-256"
+    embedding_base_url: str | None = None
+    embedding_api_key: str | None = None
+    ocr_languages: str = "chi_sim+jpn+eng"
+    ocr_mode: str = "force"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -64,6 +71,9 @@ class Settings:
         auth_mode = os.getenv("LLM_AUTH_MODE", "auto").lower()
         if auth_mode not in {"auto", "bearer", "x-api-key"}:
             raise ValueError("LLM_AUTH_MODE must be 'auto', 'bearer', or 'x-api-key'")
+        ocr_mode = os.getenv("OCR_MODE", "force").lower()
+        if ocr_mode not in {"auto", "force"}:
+            raise ValueError("OCR_MODE must be 'auto' or 'force'")
         return cls(
             llm_base_url=os.getenv(
                 "LLM_BASE_URL", "https://ark.cn-beijing.volces.com/api/coding"
@@ -96,4 +106,13 @@ class Settings:
             arxiv_contact_email=os.getenv(
                 "ARXIV_CONTACT_EMAIL", "research-agent-harness@example.com"
             ),
+            knowledge_storage_path=Path(
+                os.getenv("KNOWLEDGE_STORAGE_PATH", str(PROJECT_ROOT / "data" / "knowledge"))
+            ),
+            knowledge_max_file_size=_int_env("KNOWLEDGE_MAX_FILE_SIZE", 25 * 1024 * 1024),
+            embedding_model=os.getenv("EMBEDDING_MODEL", "local-hash-256"),
+            embedding_base_url=os.getenv("EMBEDDING_BASE_URL") or None,
+            embedding_api_key=os.getenv("EMBEDDING_API_KEY") or None,
+            ocr_languages=os.getenv("OCR_LANGUAGES", "chi_sim+jpn+eng"),
+            ocr_mode=ocr_mode,
         )

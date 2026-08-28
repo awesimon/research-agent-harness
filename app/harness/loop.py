@@ -9,15 +9,17 @@ from uuid import uuid4
 
 from app.db import SQLiteStore
 from app.harness.citations import (
+    CitationAnnotationAdded,
     CitationCompiler,
     CitationSource,
-    CitationStreamFilter,
+    CitationStreamDecoder,
+    VisibleTextDelta,
     citable_tool_result,
     citation_marker,
 )
 from app.harness.context import ContextCompiler
 from app.harness.llm import LLMClient
-from app.harness.routing import RetrievalMode, RetrievalRouter
+from app.harness.routing import RetrievalDecision, RetrievalMode, RetrievalRouter
 from app.harness.tool_policy import ToolCircuitBreaker
 from app.harness.tools import ToolRegistry
 from app.models import (
@@ -76,10 +78,12 @@ class AgentHarness:
         response_mode: str = "research",
         run_mode: str = "standard",
         thinking_mode: bool = False,
+        knowledge_base_ids: list[str] | None = None,
         on_event: EventCallback | None = None,
     ) -> ChatResponse:
         thread_id = thread_id or f"thr_{uuid4().hex}"
         run_id = run_id or f"run_{uuid4().hex}"
+        selected_knowledge_base_ids = list(dict.fromkeys(knowledge_base_ids or []))
         answer_id = f"ans_{uuid4().hex}"
         self.store.ensure_thread(thread_id, user_id)
         prior_history = self.store.conversation_history(thread_id)
@@ -100,6 +104,13 @@ class AgentHarness:
         )
         multi_source_requested = deep_research or self._requires_multiple_sources(message)
         decision = self.router.decide(message, effective_retrieval_mode)
+        if selected_knowledge_base_ids and effective_retrieval_mode != "never":
+            decision = RetrievalDecision(
+                route="research",
+                reason="knowledge_base_selected",
+                confidence=1.0,
+                requested_mode=effective_retrieval_mode,
+            )
         capability_health = ToolCircuitBreaker(
             max_consecutive_failures=self.max_consecutive_tool_failures
         )
@@ -114,6 +125,7 @@ class AgentHarness:
                 "retrieval_mode": effective_retrieval_mode,
                 "run_mode": run_mode,
                 "thinking_mode": thinking_mode,
+                **({"knowledge_base_ids": selected_knowledge_base_ids} if selected_knowledge_base_ids else {}),
             },
             on_event,
         )
@@ -144,6 +156,14 @@ class AgentHarness:
                 "Deep thinking mode is enabled. Deliberately analyze the request, evidence "
                 "quality, and possible contradictions before choosing tools or committing the "
                 "answer. Prefer a correct, well-supported result over a quick guess."
+            )
+        if selected_knowledge_base_ids:
+            system_sections.append(
+                "The backend authorized these knowledge bases for this run: "
+                + ", ".join(selected_knowledge_base_ids)
+                + ". For questions about uploaded documents, prefer the knowledge_base_search "
+                "tool. Never search, cite, or infer access to a knowledge base outside this "
+                "list, and never widen this list through tool arguments."
             )
         if decision.tools_enabled:
             system_sections.append(self.tools.planning_prompt())
@@ -193,6 +213,7 @@ class AgentHarness:
                         tool
                         for tool in self.tools.list()
                         if capability_health.allows(tool.name)
+                        and (tool.name != "knowledge_base_search" or bool(selected_knowledge_base_ids))
                     ]
                 await self._emit(
                     thread_id,
@@ -206,12 +227,13 @@ class AgentHarness:
                     },
                     on_event,
                 )
-                response, message_id = await self._call_llm(
+                response, message_id, streamed_text = await self._call_llm(
                     thread_id=thread_id,
                     run_id=run_id,
                     turn=turn,
                     messages=messages,
                     tools=available_tools,
+                    citation_sources=citation_sources,
                     thinking_mode=thinking_mode,
                     on_event=on_event,
                 )
@@ -263,7 +285,9 @@ class AgentHarness:
                         turn,
                         response.tool_calls,
                         seen_tool_calls,
-                        on_event,
+                        user_id=user_id,
+                        knowledge_base_ids=selected_knowledge_base_ids,
+                        on_event=on_event,
                     )
                     if any(
                         self.tools.is_retrieval(call.name) and bool(result.evidence)
@@ -351,15 +375,16 @@ class AgentHarness:
                     continue
 
                 evidence = self.store.get_run_evidence(thread_id, run_id)
-                answer_text = response.content.strip()
+                answer_text = response.content
                 fallback_warnings: list[str] = []
                 if response.tool_calls:
                     fallback_warnings.append(
                         "The model attempted another tool call during finalization; "
                         "the call was skipped."
                     )
-                if not answer_text:
+                if not answer_text.strip():
                     answer_text = self._fallback_answer(citation_sources)
+                    streamed_text = None
                     fallback_warnings.append(
                         "The model returned no final text; an evidence-based fallback was generated."
                     )
@@ -369,16 +394,19 @@ class AgentHarness:
                         "from the evidence retrieved so far."
                     )
 
+                citation_required = require_sources and (
+                    bool(evidence) or decision.retrieval_required
+                )
                 return await self._complete_answer(
                     answer_id=answer_id,
                     thread_id=thread_id,
                     run_id=run_id,
                     answer_text=answer_text,
+                    expected_stream_text=streamed_text,
                     evidence=evidence,
                     citation_sources=citation_sources,
                     user_id=user_id,
-                    require_sources=require_sources
-                    and (bool(evidence) or decision.retrieval_required),
+                    require_sources=citation_required,
                     extra_warnings=fallback_warnings,
                     usage=usage,
                     turns=turn,
@@ -391,6 +419,7 @@ class AgentHarness:
                 thread_id=thread_id,
                 run_id=run_id,
                 answer_text=self._fallback_answer(citation_sources),
+                expected_stream_text=None,
                 evidence=evidence,
                 citation_sources=citation_sources,
                 user_id=user_id,
@@ -422,44 +451,68 @@ class AgentHarness:
         turn: int,
         messages: list[ChatMessage],
         tools: list[Any],
+        citation_sources: dict[str, CitationSource],
         thinking_mode: bool,
         on_event: EventCallback | None,
-    ) -> tuple[LLMResponse, str]:
+    ) -> tuple[LLMResponse, str, str | None]:
         message_id = f"msg_{uuid4().hex}"
         stream = getattr(self.llm, "stream", None)
         if not callable(stream):
             response = await self._complete_llm(messages, tools, thinking_mode)
-            return response, message_id
+            return response, message_id, None
 
         final_response: LLMResponse | None = None
         emitted_delta = False
         pending_type: str | None = None
         pending_text = ""
         last_flush_at = time.monotonic()
-        citation_filter = CitationStreamFilter()
+        citation_decoder = CitationStreamDecoder(citation_sources)
+        streamed_visible = False
 
         async def flush_delta() -> None:
             nonlocal pending_type, pending_text, last_flush_at
-            nonlocal emitted_delta
+            nonlocal emitted_delta, streamed_visible
             if pending_type is None or not pending_text:
                 return
-            public_text = (
-                citation_filter.feed(pending_text)
+            operations = (
+                citation_decoder.feed(pending_text)
                 if pending_type == "text_delta"
-                else pending_text
+                else [VisibleTextDelta(pending_text)]
             )
-            event_type = (
-                "reasoning_delta" if pending_type == "reasoning_delta" else "assistant_delta"
-            )
-            if public_text:
-                emitted_delta = True
-                await self._emit(
-                    thread_id,
-                    run_id,
-                    event_type,
-                    {"message_id": message_id, "turn": turn, "delta": public_text},
-                    on_event,
-                )
+            for operation in operations:
+                if isinstance(operation, VisibleTextDelta):
+                    emitted_delta = True
+                    if pending_type == "text_delta":
+                        streamed_visible = True
+                    await self._emit(
+                        thread_id,
+                        run_id,
+                        "reasoning_delta"
+                        if pending_type == "reasoning_delta"
+                        else "assistant_delta",
+                        {
+                            "message_id": message_id,
+                            "turn": turn,
+                            "delta": operation.text,
+                        },
+                        on_event,
+                    )
+                elif isinstance(operation, CitationAnnotationAdded):
+                    await self._emit(
+                        thread_id,
+                        run_id,
+                        "response.output_text.annotation.added",
+                        {
+                            "annotation": operation.annotation.model_dump(mode="json"),
+                            "annotation_index": operation.annotation_index,
+                            "content_index": 0,
+                            "item_id": message_id,
+                            "output_index": 0,
+                            "sequence_number": operation.annotation_index,
+                            "turn": turn,
+                        },
+                        on_event,
+                    )
             pending_type = None
             pending_text = ""
             last_flush_at = time.monotonic()
@@ -484,26 +537,63 @@ class AgentHarness:
                 if len(pending_text) >= 96 or time.monotonic() - last_flush_at >= 0.06:
                     await flush_delta()
             await flush_delta()
-            trailing_text = citation_filter.finish()
-            if trailing_text:
-                emitted_delta = True
-                await self._emit(
-                    thread_id,
-                    run_id,
-                    "assistant_delta",
-                    {"message_id": message_id, "turn": turn, "delta": trailing_text},
-                    on_event,
-                )
+            if final_response is not None and not citation_decoder.raw_text and final_response.content:
+                for operation in citation_decoder.feed(final_response.content):
+                    if isinstance(operation, VisibleTextDelta):
+                        emitted_delta = True
+                        streamed_visible = True
+                        await self._emit(
+                            thread_id,
+                            run_id,
+                            "assistant_delta",
+                            {"message_id": message_id, "turn": turn, "delta": operation.text},
+                            on_event,
+                        )
+                    elif isinstance(operation, CitationAnnotationAdded):
+                        await self._emit(
+                            thread_id,
+                            run_id,
+                            "response.output_text.annotation.added",
+                            {
+                                "annotation": operation.annotation.model_dump(mode="json"),
+                                "annotation_index": operation.annotation_index,
+                                "content_index": 0,
+                                "item_id": message_id,
+                                "output_index": 0,
+                                "sequence_number": operation.annotation_index,
+                                "turn": turn,
+                            },
+                            on_event,
+                        )
+            for operation in citation_decoder.finish():
+                if isinstance(operation, VisibleTextDelta):
+                    emitted_delta = True
+                    streamed_visible = True
+                    await self._emit(
+                        thread_id,
+                        run_id,
+                        "assistant_delta",
+                        {"message_id": message_id, "turn": turn, "delta": operation.text},
+                        on_event,
+                    )
         except Exception:
             if emitted_delta:
                 raise
-            return await self._complete_llm(messages, tools, thinking_mode), message_id
+            return await self._complete_llm(messages, tools, thinking_mode), message_id, None
 
         if final_response is None:
             if emitted_delta:
                 raise RuntimeError("LLM stream ended without a final response")
-            return await self._complete_llm(messages, tools, thinking_mode), message_id
-        return final_response, message_id
+            return await self._complete_llm(messages, tools, thinking_mode), message_id, None
+        if citation_decoder.raw_text:
+            final_response = final_response.model_copy(
+                update={"content": citation_decoder.raw_text}
+            )
+        return (
+            final_response,
+            message_id,
+            citation_decoder.text if streamed_visible else None,
+        )
 
     async def _complete_llm(
         self,
@@ -535,6 +625,7 @@ class AgentHarness:
         thread_id: str,
         run_id: str,
         answer_text: str,
+        expected_stream_text: str | None,
         evidence: dict[str, Evidence],
         citation_sources: dict[str, CitationSource],
         user_id: str,
@@ -545,8 +636,13 @@ class AgentHarness:
         on_event: EventCallback | None,
     ) -> ChatResponse:
         compiled = self.citation_compiler.compile(answer_text, citation_sources)
+        if expected_stream_text is not None and compiled.output_text.text != expected_stream_text:
+            raise RuntimeError(
+                "streamed assistant text differs from the committed output_text"
+            )
         if require_sources and not evidence:
-            compiled.validation.valid = False
+            compiled.validation.annotation_valid = False
+            compiled.validation.evidence_status = "missing"
             compiled.validation.warnings.append(
                 "Source-backed answer was required, but no retrieval evidence was produced."
             )
@@ -664,9 +760,18 @@ class AgentHarness:
         turn: int,
         calls: list[ToolCall],
         seen_tool_calls: set[str],
+        *,
+        user_id: str,
+        knowledge_base_ids: list[str],
         on_event: EventCallback | None,
     ) -> list[ToolExecutionResult]:
+        effective_arguments: list[dict[str, Any]] = []
         for call in calls:
+            arguments = dict(call.arguments)
+            if call.name == "knowledge_base_search":
+                # The model cannot widen the ACL by supplying different IDs.
+                arguments["knowledge_base_ids"] = list(knowledge_base_ids)
+            effective_arguments.append(arguments)
             await self._emit(
                 thread_id,
                 run_id,
@@ -674,7 +779,7 @@ class AgentHarness:
                 {
                     "tool_call_id": call.id,
                     "tool": call.name,
-                    "arguments": call.arguments,
+                    "arguments": arguments,
                     "turn": turn,
                 },
                 on_event,
@@ -682,18 +787,22 @@ class AgentHarness:
 
         results: list[ToolExecutionResult | None] = [None] * len(calls)
         pending: list[tuple[int, Any]] = []
+        tool_context = {
+            "user_id": user_id,
+            "knowledge_base_ids": list(knowledge_base_ids),
+        }
 
-        async def execute_timed(call: ToolCall) -> ToolExecutionResult:
+        async def execute_timed(call: ToolCall, arguments: dict[str, Any]) -> ToolExecutionResult:
             started_at = time.monotonic()
-            result = await self.tools.execute(call.name, call.arguments)
+            result = await self.tools.execute(call.name, arguments, context=tool_context)
             result.metadata = {
                 **result.metadata,
                 "duration_ms": round((time.monotonic() - started_at) * 1000),
             }
             return result
 
-        for index, call in enumerate(calls):
-            fingerprint = self.tools.call_fingerprint(call.name, call.arguments)
+        for index, (call, arguments) in enumerate(zip(calls, effective_arguments, strict=True)):
+            fingerprint = self.tools.call_fingerprint(call.name, arguments)
             if fingerprint in seen_tool_calls:
                 results[index] = ToolExecutionResult(
                     content=(
@@ -706,7 +815,7 @@ class AgentHarness:
                 )
                 continue
             seen_tool_calls.add(fingerprint)
-            pending.append((index, execute_timed(call)))
+            pending.append((index, execute_timed(call, arguments)))
 
         if pending:
             executed = await asyncio.gather(*(job for _, job in pending))
@@ -722,14 +831,27 @@ class AgentHarness:
     @staticmethod
     def _finalization_instruction(sources: dict[str, CitationSource]) -> str:
         if sources:
-            source_ids = ", ".join(sources)
+            # Include the complete, run-specific marker strings in the final-turn
+            # instruction.  Naming only ``turn0block0`` is ambiguous to models and
+            # was the reason some providers emitted ``cite: turn0block0`` instead
+            # of the private custom-retrieval marker.
+            markers = "\n".join(
+                f"- {citation_marker(source_id)}"
+                for source_id in sources
+            )
             return (
                 "This is the final turn for this run. Do not call any more tools. "
                 "Answer now using only the evidence already retrieved. Give the best useful "
-                "partial answer if the research is incomplete, state important limitations, "
-                "and cite factual claims with the exact available source reference IDs: "
-                f"{source_ids}. Use only the Citation Marker syntax defined in the system "
-                "instructions."
+                "partial answer if the research is incomplete, and state important limitations.\n\n"
+                "For every factual claim supported by retrieved evidence, copy one of the "
+                "complete literal Citation Markers listed below immediately after the claim's "
+                "punctuation. Copy the entire marker, including its private boundary characters; "
+                "do not rewrite it. The source ID by itself is invalid. Do not output ``cite:``, "
+                "``[cite]``, ``[]``, Markdown links, raw URLs, XML-like ``<cite>`` tags, or any "
+                "other citation syntax. The private marker is parsed into a structured citation "
+                "and will not be shown to the user.\n\n"
+                "Complete literal Citation Markers available in this run:\n"
+                f"{markers}"
             )
         return (
             "This is the final turn for this run. Do not call any more tools. "

@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def utc_now() -> datetime:
@@ -111,11 +111,15 @@ class CitationDetail(Citation):
 
 
 class CitationValidation(BaseModel):
-    valid: bool
+    """Citation protocol validity, separate from evidence-quality warnings."""
+
+    annotation_valid: bool
+    evidence_status: Literal["not_applicable", "cited", "warning", "missing"]
     cited_source_ids: list[str] = Field(default_factory=list)
     invalid_source_ids: list[str] = Field(default_factory=list)
     cited_evidence_ids: list[str] = Field(default_factory=list)
-    uncited_factual_claims: list[str] = Field(default_factory=list)
+    malformed_markers: list[str] = Field(default_factory=list)
+    raw_source_mentions: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -133,6 +137,7 @@ EventType = Literal[
     "tool_disabled",
     "skill_loaded",
     "citation_validation",
+    "response.output_text.annotation.added",
     "answer_completed",
     "run_completed",
     "run_cancelled",
@@ -162,6 +167,8 @@ class ChatRequest(BaseModel):
     response_mode: Literal["concise", "research"] = "research"
     run_mode: Literal["standard", "research"] = "standard"
     thinking_mode: bool = False
+    knowledge_base_ids: list[str] = Field(default_factory=list, max_length=50)
+    run_id: str | None = Field(default=None, min_length=1, max_length=200)
 
     @model_validator(mode="after")
     def normalize_session_id(self) -> "ChatRequest":
@@ -241,3 +248,107 @@ class ToolInfo(BaseModel):
     name: str
     description: str
     input_schema: dict[str, Any]
+
+# Knowledge-base ingestion models. These are intentionally backend-owned so the
+# UI can render CRUD and long-running ingestion without knowing storage details.
+KnowledgeBaseStatus = Literal["active", "archived"]
+KnowledgeFileStatus = Literal["queued", "parsing", "chunking", "embedding", "completed", "failed", "cancelled"]
+
+
+class KnowledgeBaseCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=2_000)
+
+    @field_validator("name")
+    @classmethod
+    def name_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Knowledge base name must not be blank")
+        return value
+
+
+class KnowledgeBaseUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=2_000)
+    status: KnowledgeBaseStatus | None = None
+
+    @field_validator("name")
+    @classmethod
+    def optional_name_must_not_be_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("Knowledge base name must not be blank")
+        return value
+
+
+class KnowledgeBaseSummary(BaseModel):
+    id: str
+    user_id: str
+    name: str
+    description: str
+    status: KnowledgeBaseStatus
+    file_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class KnowledgeFileUpdate(BaseModel):
+    original_filename: str | None = Field(default=None, min_length=1, max_length=255)
+
+    @field_validator("original_filename")
+    @classmethod
+    def optional_filename_must_not_be_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("Filename must not be blank")
+        return value
+
+
+class KnowledgeFileSummary(BaseModel):
+    id: str
+    knowledge_base_id: str
+    user_id: str
+    original_filename: str
+    content_type: str
+    size: int
+    checksum: str
+    status: KnowledgeFileStatus
+    parse_progress: int = Field(ge=0, le=100)
+    vector_progress: int = Field(ge=0, le=100)
+    error: dict[str, Any] | None = None
+    chunk_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class KnowledgeFileContent(KnowledgeFileSummary):
+    markdown: str = ""
+
+
+class IngestionProgress(BaseModel):
+    file_id: str
+    status: KnowledgeFileStatus
+    phase: str
+    progress: int = Field(ge=0, le=100)
+    parse_progress: int = Field(ge=0, le=100)
+    vector_progress: int = Field(ge=0, le=100)
+    processed_units: int = 0
+    total_units: int = 0
+    current_message: str = ""
+    error: dict[str, Any] | None = None
+    updated_at: datetime
+
+
+class KnowledgeChunk(BaseModel):
+    id: str
+    file_id: str
+    chunk_index: int
+    content: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    embedding: list[float] = Field(default_factory=list)
+    embedding_model: str

@@ -44,6 +44,60 @@ the records that support them.
 - expandable reasoning and tool traces, session history, and trajectory views;
 - graceful partial-answer finalization instead of user-visible budget failures;
 - React/Cordis frontend with plugin-based UI composition.
+- Knowledge-base CRUD with per-user file CRUD, upload validation, and durable ingestion progress;
+- PDF/Office-to-Markdown parsing with a canonical LibreOffice/PDF rasterization + Tesseract OCR pipeline;
+- chunking plus configurable OpenAI-compatible embeddings (or an explicitly named deterministic local fallback);
+- AG-UI-compatible chat streaming with durable replayable run events and frontend adaptation.
+
+## Knowledge base API
+
+Knowledge bases and files are scoped by the temporary `user_id` contract. The current
+frontend sends both `?user_id=...` and `x-rag-user`; production deployments should
+replace this with a real authenticated identity dependency before exposing the service
+outside a trusted environment.
+
+```text
+GET    /api/knowledge-bases
+POST   /api/knowledge-bases                 {"name":"...","description":"..."}
+GET    /api/knowledge-bases/{id}
+PATCH  /api/knowledge-bases/{id}
+DELETE /api/knowledge-bases/{id}
+GET    /api/knowledge-bases/{id}/files
+POST   /api/knowledge-bases/{id}/files      multipart field: file
+GET    /api/knowledge-bases/{id}/files/{file_id}
+PATCH  /api/knowledge-bases/{id}/files/{file_id}
+DELETE /api/knowledge-bases/{id}/files/{file_id}
+GET    /api/knowledge-bases/{id}/files/{file_id}/content
+GET    /api/knowledge-bases/{id}/files/{file_id}/progress
+```
+
+Supported uploads are `.txt`, `.md`, `.markdown`, `.pdf`, `.doc`, `.docx`, `.ppt`,
+and `.pptx`. PDF and Office files use the canonical LibreOffice/PDF rasterization
+path and send every rendered page to Tesseract, producing page-labelled Markdown.
+Set `OCR_LANGUAGES` (default `chi_sim+jpn+eng`) to the installed language packs.
+`OCR_MODE=force` is the default and requires `pdftoppm`, Tesseract, and
+LibreOffice/`soffice` for Office files; `OCR_MODE=auto` can be used for a local
+compatibility fallback that prefers a PDF text layer or pandoc/Python extraction.
+
+Ingestion transitions through `queued → parsing → chunking → embedding → completed`
+(or `failed`/`cancelled`). Progress is persisted in SQLite and unfinished rows are
+re-scheduled on application startup. Embeddings use `EMBEDDING_BASE_URL`,
+`EMBEDDING_API_KEY`, and `EMBEDDING_MODEL` when configured; otherwise the
+`local-hash-256` fallback is used for development only.
+
+The bundled SQLite cosine search is appropriate for small datasets and a single
+process. For production, move ingestion to a durable task queue and use a vector
+database/embedding service with operational retry, backpressure, and observability.
+
+## AG-UI chat streaming
+
+`POST /api/chat/stream` accepts an AG-UI-style envelope containing `threadId`, `runId`,
+`messages`, `metadata.user_id`, and optional `knowledgeBaseIds`. The response is
+`text/event-stream` with lifecycle and message events such as `RUN_STARTED`,
+`TEXT_MESSAGE_START`, `TEXT_MESSAGE_CONTENT`, `TEXT_MESSAGE_END`, `TOOL_CALL_*`,
+and `RUN_FINISHED`/`RUN_ERROR`. The browser Cordis connection plugin maps these
+wire events into the existing trajectory/conversation projections and includes the
+selected knowledge bases in future turns.
 
 ## Architecture
 
@@ -92,20 +146,22 @@ the durable `run_started` event.
 
 ### Frontend stack
 
-The frontend follows the DeepSeek Harness web stack: React 18, TypeScript 6,
-Vite 6, Zustand 4.4.7, Immer 10.1.1, TanStack Virtual, pnpm, and CSS Modules.
-The checked-in production bundle under `app/static` includes the resizable
-three-column AppFrame, project/workspace grouping, a separate Recent section
-for unassociated conversations, semantic conversation nodes, expandable tool
-rows, a shared details inspector, and the filtered/virtualized trajectory
-timeline.
-It directly uses
-the MIT-licensed `@deepseek-ai/dsh-client-ui-primitives` package for Markdown,
-code highlighting, disclosure rows, JSON inspection, hover cards, icons, and
-state indicators. The FastAPI/SSE adapter and project persistence remain
-application-specific; the display layer reuses DeepSeek Harness' Cordis
-runtime, RPC contracts, Session object layer, and `ui-workspace`. The retained
-local-workspace adapter is not exposed in the current SaaS profile.
+The frontend follows the DeepSeek Harness web architecture: a thin Vite shell
+loads Cordis client plugins selected by `frontend/profile/python-harness.json`.
+The vendored DSH/Cordis source and application-specific plugins now live in the
+single `frontend/` pnpm workspace. Custom features such as knowledge-base
+management are isolated under `frontend/plugins/`; the profile assembles them
+with the upstream client packages into `frontend/dist`. The build never writes
+into the backend's `app/static` directory.
+
+The selected UI includes the resizable three-column AppFrame,
+project/workspace grouping, a separate Recent section for unassociated
+conversations, semantic conversation nodes, expandable tool rows, a shared
+details inspector, and the filtered/virtualized trajectory timeline. The
+FastAPI adapter and project persistence remain application-specific; the
+display layer reuses DeepSeek Harness' Cordis runtime, RPC contracts, Session
+object layer, and `ui-workspace`. The retained local-workspace adapter is not
+exposed in the current SaaS profile.
 
 DeepSeek names and brand assets are not used as product identity. Upstream
 attribution and the MIT notice are in `frontend/THIRD_PARTY_NOTICES.md`.
@@ -120,9 +176,11 @@ cp .env.example .env
 
 Edit `.env` and set `LLM_API_KEY`. Do not commit `.env`.
 
-The Cordis production bundle is checked in, so running the Python service does
-not require a frontend build. `frontend/` is the preserved pre-Cordis UI source
-and is not the bundle served by the current application.
+During migration, `app/static` remains the known-good port-8000 rollback
+bundle. The independent frontend is assembled under `frontend/dist` from the
+self-contained `frontend/` workspace and is served on port 5173. Keeping both
+surfaces temporarily makes it possible to compare them before removing the
+backend static mounts.
 
 For the Alibaba Cloud Model Studio compatible endpoint used by this project:
 
@@ -134,19 +192,32 @@ LLM_MODEL=deepseek-v4-flash-0731
 LLM_API_KEY=your-key
 ```
 
-Start the API and UI:
+Start the API in one terminal:
 
 ```bash
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --timeout-graceful-shutdown 5
 ```
 
-Open [http://localhost:8000](http://localhost:8000). API documentation is at `/docs`.
+Start the independent frontend in another terminal:
 
-Run tests:
+```bash
+cd frontend
+pnpm install
+pnpm dev
+```
+
+Open [http://127.0.0.1:5173](http://127.0.0.1:5173). Vite owns the page,
+assets, and `/plugins` routes and proxies `/api` to the Python service on port
+8000. API documentation remains at
+[http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs). The page at port 8000
+is intentionally retained as the rollback baseline during this migration.
+See `frontend/README.md` for the DSH rebuild and path-override commands.
+
+Run tests and verify the frontend assembly:
 
 ```bash
 uv run pytest -q
-cd frontend && pnpm test
+cd frontend && pnpm test && pnpm build
 ```
 
 Run deterministic unit/integration coverage first, then optional real-model evaluation cases against a running server:

@@ -22,6 +22,7 @@ def evidence(item_id: str, value: str) -> Evidence:
         source_type="test",
         source_object_id=item_id,
         title=f"Evidence {value}",
+        uri=f"https://example.test/{item_id}",
         locator=SourceLocator(label="test"),
         excerpt=f"Independent source {value} supports the result.",
         summary=f"Source {value} supports the result.",
@@ -109,7 +110,7 @@ def test_independent_tools_execute_concurrently(tmp_path: Path) -> None:
             context=ContextCompiler(SkillManager(tmp_path / "skills")),
         )
         result = await harness.run("compare A and B", require_sources=True)
-        assert result.validation.valid
+        assert result.validation.annotation_valid
         assert {item.evidence_ids[0] for item in result.citations} == {"ev_a", "ev_b"}
         store.close()
 
@@ -144,7 +145,7 @@ def test_equivalent_tool_calls_are_deduplicated(tmp_path: Path) -> None:
         )
         result = await harness.run("find one thing", require_sources=True)
         assert executions == 1
-        assert result.validation.valid
+        assert result.validation.annotation_valid
         duplicate_results = [
             event
             for event in store.list_events(result.session_id)

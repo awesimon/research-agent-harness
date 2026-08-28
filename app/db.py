@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from pathlib import Path
 from threading import RLock
@@ -16,6 +17,10 @@ from app.models import (
     RunInfo,
     SessionSummary,
     WorkspaceSummary,
+    KnowledgeBaseSummary,
+    KnowledgeFileSummary,
+    IngestionProgress,
+    KnowledgeChunk,
     utc_now,
 )
 
@@ -62,6 +67,66 @@ class SQLiteStore:
 
                 CREATE INDEX IF NOT EXISTS workspaces_user_position
                     ON workspaces(user_id, position);
+
+                CREATE TABLE IF NOT EXISTS knowledge_bases (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(user_id, name)
+                );
+                CREATE INDEX IF NOT EXISTS knowledge_bases_user ON knowledge_bases(user_id, updated_at);
+
+                CREATE TABLE IF NOT EXISTS knowledge_files (
+                    id TEXT PRIMARY KEY,
+                    knowledge_base_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    original_filename TEXT NOT NULL,
+                    content_type TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    storage_path TEXT NOT NULL,
+                    markdown_path TEXT,
+                    parsed_markdown TEXT NOT NULL DEFAULT '',
+                    checksum TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    parse_progress INTEGER NOT NULL DEFAULT 0,
+                    vector_progress INTEGER NOT NULL DEFAULT 0,
+                    error_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(knowledge_base_id) REFERENCES knowledge_bases(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS knowledge_files_kb ON knowledge_files(knowledge_base_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS knowledge_chunks (
+                    id TEXT PRIMARY KEY,
+                    file_id TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    embedding_json TEXT NOT NULL,
+                    embedding_model TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(file_id) REFERENCES knowledge_files(id) ON DELETE CASCADE,
+                    UNIQUE(file_id, chunk_index)
+                );
+
+                CREATE TABLE IF NOT EXISTS ingestion_jobs (
+                    id TEXT PRIMARY KEY,
+                    file_id TEXT NOT NULL UNIQUE,
+                    phase TEXT NOT NULL,
+                    progress INTEGER NOT NULL DEFAULT 0,
+                    processed_units INTEGER NOT NULL DEFAULT 0,
+                    total_units INTEGER NOT NULL DEFAULT 0,
+                    current_message TEXT NOT NULL DEFAULT '',
+                    error_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(file_id) REFERENCES knowledge_files(id) ON DELETE CASCADE
+                );
 
                 CREATE TABLE IF NOT EXISTS events (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -211,13 +276,16 @@ class SQLiteStore:
             self._repair_noncanonical_citation_outputs()
 
     def _repair_noncanonical_citation_outputs(self) -> None:
-        """Recompile persisted provider-specific citation tags into annotations."""
+        """Recompile persisted citation output through the canonical decoder."""
         from app.harness.citations import CitationCompiler, CitationSource
 
         rows = self._connection.execute(
             """
-            SELECT id, run_id, raw_answer FROM answers
-            WHERE raw_answer LIKE '%[cite]turn%' OR raw_answer LIKE '%[](cite turn%'
+            SELECT id, run_id, raw_answer, rendered_answer FROM answers
+            WHERE raw_answer LIKE '%[cite]turn%'
+               OR raw_answer LIKE '%[](cite turn%'
+               OR raw_answer LIKE '%(cite:%'
+               OR raw_answer LIKE '%（cite:%'
             """
         ).fetchall()
         compiler = CitationCompiler()
@@ -245,10 +313,8 @@ class SQLiteStore:
                         source_map[source_id] = CitationSource(
                             source_id=source_id, evidence=item
                         )
-            if not source_map:
-                continue
             compiled = compiler.compile(row["raw_answer"], source_map)
-            if not compiled.citations:
+            if compiled.output_text.text == row["rendered_answer"]:
                 continue
             citations_payload = [
                 item.model_dump(mode="json") for item in compiled.citations
@@ -405,6 +471,40 @@ class SQLiteStore:
                     run_id,
                 ),
             )
+
+    def fail_run(self, run_id: str, *, error: dict[str, Any]) -> int | None:
+        """Mark a run failed and durably append exactly one run_failed event.
+
+        Returns False when the run is already terminal. This keeps the durable
+        status and event log consistent when an exception escapes the harness
+        after it has emitted its own events.
+        """
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT thread_id, status FROM runs WHERE id=?", (run_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            if row["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+                return None
+            now = utc_now().isoformat()
+            self._connection.execute(
+                "UPDATE runs SET status='failed', error_json=?, updated_at=? WHERE id=?",
+                (json.dumps(error, ensure_ascii=False), now, run_id),
+            )
+            event = HarnessEvent(
+                thread_id=row["thread_id"],
+                session_id=row["thread_id"],
+                run_id=run_id,
+                type="run_failed",
+                payload=error,
+            )
+            self._connection.execute(
+                "INSERT INTO events(id, thread_id, run_id, type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (event.id, event.thread_id, run_id, event.type, json.dumps(error, ensure_ascii=False), now),
+            )
+            event.seq = int(self._connection.execute("SELECT last_insert_rowid()").fetchone()[0])
+        return event.seq
 
     def get_run(self, run_id: str, *, user_id: str | None = None) -> RunInfo | None:
         with self._lock:
@@ -672,6 +772,291 @@ class SQLiteStore:
                 (utc_now().isoformat(), workspace_id, user_id),
             )
         return next(item for item in self.list_workspaces(user_id) if item.workspace_id == workspace_id)
+
+    @staticmethod
+    def _knowledge_file_from_row(row: sqlite3.Row, chunk_count: int = 0) -> KnowledgeFileSummary:
+        return KnowledgeFileSummary(
+            id=row["id"], knowledge_base_id=row["knowledge_base_id"], user_id=row["user_id"],
+            original_filename=row["original_filename"], content_type=row["content_type"],
+            size=row["size"], checksum=row["checksum"], status=row["status"],
+            parse_progress=row["parse_progress"], vector_progress=row["vector_progress"],
+            error=json.loads(row["error_json"]) if row["error_json"] else None,
+            chunk_count=chunk_count, created_at=row["created_at"], updated_at=row["updated_at"],
+        )
+
+    def create_knowledge_base(self, *, user_id: str, name: str, description: str = "") -> KnowledgeBaseSummary:
+        name = name.strip()
+        if not name:
+            raise ValueError("Knowledge base name must not be blank")
+        now = utc_now().isoformat(); kb_id = f"kb_{uuid4().hex}"
+        with self._lock, self._connection:
+            try:
+                self._connection.execute(
+                    "INSERT INTO knowledge_bases(id,user_id,name,description,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                    (kb_id, user_id, name.strip(), description, now, now),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("Knowledge base name already exists") from exc
+        return self.get_knowledge_base(kb_id, user_id=user_id)  # type: ignore[return-value]
+
+    def list_knowledge_bases(self, user_id: str) -> list[KnowledgeBaseSummary]:
+        with self._lock:
+            rows = self._connection.execute("""
+                SELECT b.*, COUNT(f.id) AS file_count FROM knowledge_bases b
+                LEFT JOIN knowledge_files f ON f.knowledge_base_id=b.id
+                WHERE b.user_id=? GROUP BY b.id ORDER BY b.updated_at DESC
+            """, (user_id,)).fetchall()
+        return [KnowledgeBaseSummary(id=r["id"], user_id=r["user_id"], name=r["name"], description=r["description"], status=r["status"], file_count=r["file_count"], created_at=r["created_at"], updated_at=r["updated_at"]) for r in rows]
+
+    def get_knowledge_base(self, kb_id: str, *, user_id: str) -> KnowledgeBaseSummary | None:
+        with self._lock:
+            row = self._connection.execute("""
+                SELECT b.*, COUNT(f.id) AS file_count FROM knowledge_bases b
+                LEFT JOIN knowledge_files f ON f.knowledge_base_id=b.id
+                WHERE b.id=? AND b.user_id=? GROUP BY b.id
+            """, (kb_id, user_id)).fetchone()
+        if row is None: return None
+        return KnowledgeBaseSummary(id=row["id"], user_id=row["user_id"], name=row["name"], description=row["description"], status=row["status"], file_count=row["file_count"], created_at=row["created_at"], updated_at=row["updated_at"])
+
+    def update_knowledge_base(self, kb_id: str, *, user_id: str, name: str | None = None, description: str | None = None, status: str | None = None) -> KnowledgeBaseSummary | None:
+        current = self.get_knowledge_base(kb_id, user_id=user_id)
+        if current is None: return None
+        if name is not None:
+            name = name.strip()
+            if not name:
+                raise ValueError("Knowledge base name must not be blank")
+        now = utc_now().isoformat()
+        with self._lock, self._connection:
+            try:
+                self._connection.execute("""UPDATE knowledge_bases SET name=?, description=?, status=?, updated_at=? WHERE id=? AND user_id=?""", (name.strip() if name is not None else current.name, description if description is not None else current.description, status or current.status, now, kb_id, user_id))
+            except sqlite3.IntegrityError as exc: raise ValueError("Knowledge base name already exists") from exc
+        return self.get_knowledge_base(kb_id, user_id=user_id)
+
+    def delete_knowledge_base(self, kb_id: str, *, user_id: str) -> list[tuple[str, str | None]] | None:
+        """Delete a knowledge base and return its persisted file paths.
+
+        The caller must stop ingestion workers before invoking this method.
+        Returning the paths from the same transaction avoids a race where a
+        background task can write a new path after the caller has enumerated
+        files for cleanup.
+        """
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT id FROM knowledge_bases WHERE id=? AND user_id=?",
+                (kb_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            files = self._connection.execute(
+                "SELECT storage_path, markdown_path FROM knowledge_files "
+                "WHERE knowledge_base_id=? AND user_id=?",
+                (kb_id, user_id),
+            ).fetchall()
+            self._connection.execute(
+                "DELETE FROM knowledge_bases WHERE id=? AND user_id=?",
+                (kb_id, user_id),
+            )
+        return [(row["storage_path"], row["markdown_path"]) for row in files]
+
+    def create_knowledge_file(self, *, kb_id: str, user_id: str, filename: str, content_type: str, size: int, storage_path: str, checksum: str, file_id: str | None = None) -> KnowledgeFileSummary:
+        if self.get_knowledge_base(kb_id, user_id=user_id) is None: raise SessionOwnershipError("Knowledge base not found")
+        now=utc_now().isoformat(); file_id=file_id or f"file_{uuid4().hex}"
+        with self._lock, self._connection:
+            self._connection.execute("""INSERT INTO knowledge_files(id,knowledge_base_id,user_id,original_filename,content_type,size,storage_path,checksum,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)""", (file_id,kb_id,user_id,filename,content_type,size,storage_path,checksum,now,now))
+            self._connection.execute("""INSERT INTO ingestion_jobs(id,file_id,phase,created_at,updated_at) VALUES(?,?,?, ?, ?)""", (f"job_{uuid4().hex}",file_id,"queued",now,now))
+            self._connection.execute("UPDATE knowledge_bases SET updated_at=? WHERE id=?", (now,kb_id))
+        return self.get_knowledge_file(file_id, user_id=user_id)  # type: ignore[return-value]
+
+    def list_pending_knowledge_file_ids(self) -> list[str]:
+        """Return files whose ingestion did not reach a terminal state."""
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT f.id
+                FROM knowledge_files f
+                JOIN ingestion_jobs j ON j.file_id=f.id
+                WHERE f.status IN ('queued', 'parsing', 'chunking', 'embedding')
+                   OR j.phase IN ('queued', 'parsing', 'chunking', 'embedding')
+                ORDER BY f.created_at ASC
+                """
+            ).fetchall()
+        return [str(row["id"]) for row in rows]
+
+    def prepare_file_for_ingestion(self, file_id: str) -> str | None:
+        """Reset durable progress before replaying one file.
+
+        Returns the previous Markdown path so the caller can remove the stale
+        derived artifact outside the SQLite transaction.
+        """
+        now = utc_now().isoformat()
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT markdown_path FROM knowledge_files WHERE id=?", (file_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            self._connection.execute(
+                """
+                UPDATE knowledge_files
+                SET status='parsing', parse_progress=0, vector_progress=0,
+                    parsed_markdown='', markdown_path=NULL, error_json=NULL,
+                    updated_at=?
+                WHERE id=?
+                """,
+                (now, file_id),
+            )
+            self._connection.execute(
+                """
+                UPDATE ingestion_jobs
+                SET phase='parsing', progress=0, processed_units=0,
+                    total_units=0, current_message='Queued for parsing',
+                    error_json=NULL, updated_at=?
+                WHERE file_id=?
+                """,
+                (now, file_id),
+            )
+            self._connection.execute("DELETE FROM knowledge_chunks WHERE file_id=?", (file_id,))
+        return row["markdown_path"]
+
+    def get_knowledge_file_for_processing(self, file_id: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self._connection.execute("SELECT * FROM knowledge_files WHERE id=?", (file_id,)).fetchone()
+
+    def get_knowledge_file(self, file_id: str, *, user_id: str) -> KnowledgeFileSummary | None:
+        with self._lock:
+            row=self._connection.execute("""SELECT f.*, COUNT(c.id) AS chunk_count FROM knowledge_files f LEFT JOIN knowledge_chunks c ON c.file_id=f.id WHERE f.id=? AND f.user_id=? GROUP BY f.id""", (file_id,user_id)).fetchone()
+        return None if row is None else self._knowledge_file_from_row(row, row["chunk_count"])
+
+    def list_knowledge_files(self, kb_id: str, *, user_id: str) -> list[KnowledgeFileSummary]:
+        with self._lock:
+            rows=self._connection.execute("""SELECT f.*, COUNT(c.id) AS chunk_count FROM knowledge_files f LEFT JOIN knowledge_chunks c ON c.file_id=f.id WHERE f.knowledge_base_id=? AND f.user_id=? GROUP BY f.id ORDER BY f.created_at DESC""",(kb_id,user_id)).fetchall()
+        return [self._knowledge_file_from_row(r,r["chunk_count"]) for r in rows]
+
+    def knowledge_file_paths(self, file_id: str, *, user_id: str) -> tuple[str, str | None] | None:
+        with self._lock:
+            row=self._connection.execute("SELECT storage_path, markdown_path FROM knowledge_files WHERE id=? AND user_id=?",(file_id,user_id)).fetchone()
+        return None if row is None else (row["storage_path"], row["markdown_path"])
+
+    def update_knowledge_file(self, file_id: str, *, user_id: str, filename: str | None = None) -> KnowledgeFileSummary | None:
+        current=self.get_knowledge_file(file_id,user_id=user_id)
+        if current is None:return None
+        if filename is not None:
+            filename = filename.strip()
+            if not filename:
+                raise ValueError("Filename must not be blank")
+        with self._lock,self._connection:
+            self._connection.execute("UPDATE knowledge_files SET original_filename=?,updated_at=? WHERE id=? AND user_id=?",(filename.strip() if filename is not None else current.original_filename,utc_now().isoformat(),file_id,user_id))
+        return self.get_knowledge_file(file_id,user_id=user_id)
+
+    def delete_knowledge_file(self, file_id: str, *, user_id: str) -> tuple[str, str | None] | None:
+        # Read and delete in one transaction. This keeps cleanup metadata tied
+        # to the exact row being removed and avoids a second caller observing a
+        # stale path between the read and DELETE.
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT storage_path, markdown_path FROM knowledge_files WHERE id=? AND user_id=?",
+                (file_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            self._connection.execute(
+                "DELETE FROM knowledge_files WHERE id=? AND user_id=?",
+                (file_id, user_id),
+            )
+        return row["storage_path"], row["markdown_path"]
+
+    def set_file_processing(self, file_id: str, *, status: str, phase: str, progress: int, parse_progress: int | None = None, vector_progress: int | None = None, processed_units: int = 0, total_units: int = 0, current_message: str = "", error: dict[str, Any] | None = None, markdown: str | None = None, markdown_path: str | None = None) -> bool:
+        """Update ingestion state and return whether the file row still exists.
+
+        Ingestion and deletion can race. Returning the file update rowcount lets
+        the worker discard a just-produced derived artifact when deletion won
+        before it published Markdown metadata.
+        """
+        now = utc_now().isoformat()
+        with self._lock, self._connection:
+            # Deletion can legitimately win the race with a cancellation
+            # callback. Both updates are deliberately no-ops if the row is gone.
+            cursor = self._connection.execute("""UPDATE knowledge_files SET status=?,parse_progress=COALESCE(?,parse_progress),vector_progress=COALESCE(?,vector_progress),error_json=?,parsed_markdown=COALESCE(?,parsed_markdown),markdown_path=COALESCE(?,markdown_path),updated_at=? WHERE id=?""", (status, parse_progress, vector_progress, json.dumps(error, ensure_ascii=False) if error else None, markdown, markdown_path, now, file_id))
+            self._connection.execute("""UPDATE ingestion_jobs SET phase=?,progress=?,processed_units=?,total_units=?,current_message=?,error_json=?,updated_at=? WHERE file_id=?""", (phase, max(0, min(100, progress)), processed_units, total_units, current_message, json.dumps(error, ensure_ascii=False) if error else None, now, file_id))
+            return cursor.rowcount > 0
+
+    def replace_knowledge_chunks(self, file_id: str, chunks: list[KnowledgeChunk]) -> None:
+        with self._lock, self._connection:
+            exists = self._connection.execute(
+                "SELECT 1 FROM knowledge_files WHERE id=?", (file_id,)
+            ).fetchone()
+            if exists is None:
+                return
+            self._connection.execute("DELETE FROM knowledge_chunks WHERE file_id=?", (file_id,))
+            self._connection.executemany("""INSERT INTO knowledge_chunks(id,file_id,chunk_index,content,metadata_json,embedding_json,embedding_model,created_at) VALUES(?,?,?,?,?,?,?,?)""", [(c.id, file_id, c.chunk_index, c.content, json.dumps(c.metadata, ensure_ascii=False), json.dumps(c.embedding), c.embedding_model, utc_now().isoformat()) for c in chunks])
+
+    def search_knowledge_chunks(
+        self,
+        *,
+        user_id: str,
+        knowledge_base_ids: list[str],
+        query_embedding: list[float],
+        top_k: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Return cosine-ranked completed chunks owned by ``user_id``.
+
+        The ownership predicate is part of the SQL query, not a post-filter, so
+        an LLM-supplied knowledge-base ID can never cross the tenant boundary.
+        Embeddings are deliberately stored as JSON for this small SQLite
+        harness; production deployments can replace this method with a vector
+        database adapter without changing the tool contract.
+        """
+        ids = [item for item in dict.fromkeys(knowledge_base_ids) if item]
+        if not ids or not query_embedding:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            rows = self._connection.execute(
+                f"""
+                SELECT c.id AS chunk_id, c.file_id, c.chunk_index, c.content,
+                       c.metadata_json, c.embedding_json, f.original_filename,
+                       f.checksum, f.knowledge_base_id
+                FROM knowledge_chunks c
+                JOIN knowledge_files f ON f.id=c.file_id
+                JOIN knowledge_bases b ON b.id=f.knowledge_base_id
+                WHERE f.user_id=? AND b.user_id=?
+                  AND b.status='active' AND f.status='completed'
+                  AND f.knowledge_base_id IN ({placeholders})
+                """,
+                [user_id, user_id, *ids],
+            ).fetchall()
+        query_norm = math.sqrt(sum(value * value for value in query_embedding))
+        if query_norm == 0:
+            return []
+        scored: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                embedding = [float(value) for value in json.loads(row["embedding_json"])]
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if len(embedding) != len(query_embedding):
+                continue
+            denominator = query_norm * math.sqrt(sum(value * value for value in embedding))
+            similarity = (sum(a * b for a, b in zip(query_embedding, embedding, strict=True)) / denominator) if denominator else 0.0
+            scored.append({
+                "chunk_id": row["chunk_id"],
+                "file_id": row["file_id"],
+                "chunk_index": row["chunk_index"],
+                "content": row["content"],
+                "metadata": json.loads(row["metadata_json"]) or {},
+                "original_filename": row["original_filename"],
+                "checksum": row["checksum"],
+                "knowledge_base_id": row["knowledge_base_id"],
+                "similarity": similarity,
+            })
+        scored.sort(key=lambda item: item["similarity"], reverse=True)
+        return scored[: max(1, min(top_k, 20))]
+
+    def get_ingestion_progress(self, file_id: str, *, user_id: str) -> IngestionProgress | None:
+        with self._lock:
+            row=self._connection.execute("""SELECT f.*, j.phase,j.progress,j.processed_units,j.total_units,j.current_message,j.error_json FROM knowledge_files f JOIN ingestion_jobs j ON j.file_id=f.id WHERE f.id=? AND f.user_id=?""",(file_id,user_id)).fetchone()
+        if row is None:return None
+        return IngestionProgress(file_id=file_id,status=row["status"],phase=row["phase"],progress=row["progress"],parse_progress=row["parse_progress"],vector_progress=row["vector_progress"],processed_units=row["processed_units"],total_units=row["total_units"],current_message=row["current_message"],error=json.loads(row["error_json"]) if row["error_json"] else None,updated_at=row["updated_at"])
 
     def append_event(self, event: HarnessEvent) -> int:
         self.ensure_thread(event.thread_id)

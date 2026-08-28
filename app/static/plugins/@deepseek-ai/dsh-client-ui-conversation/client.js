@@ -7536,9 +7536,29 @@ window.__ModuleLoader__.load({
 					break;
 				case "text-delta": {
 					const previous = blocks[chunk.index];
+					const base = previous?.kind === "text" ? previous : {
+						kind: "text",
+						text: ""
+					};
 					blocks[chunk.index] = {
 						kind: "text",
-						text: (previous?.kind === "text" ? previous.text : "") + chunk.text
+						text: base.text + chunk.text,
+						...base.annotations === void 0 ? {} : { annotations: base.annotations }
+					};
+					break;
+				}
+				case "text-annotation-added": {
+					const previous = blocks[chunk.index];
+					const base = previous?.kind === "text" ? previous : {
+						kind: "text",
+						text: ""
+					};
+					const annotations = [...base.annotations ?? []];
+					annotations[chunk.annotationIndex] = chunk.annotation;
+					blocks[chunk.index] = {
+						kind: "text",
+						text: base.text,
+						annotations: annotations.filter(Boolean)
 					};
 					break;
 				}

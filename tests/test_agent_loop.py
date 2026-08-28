@@ -159,6 +159,38 @@ class ModeAwareLLM:
         )
 
 
+class MissingCitationLLM:
+    def __init__(self):
+        self.calls = 0
+        self.repair_prompt = ""
+
+    async def complete(self, messages, tools):
+        self.calls += 1
+        if self.calls == 1:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="repair_search",
+                        name="demo_search",
+                        arguments={"query": "agentic rag"},
+                    )
+                ]
+            )
+        if self.calls == 2:
+            return LLMResponse(
+                content="The evaluation improved accuracy by 18%[].",
+                usage={"input_tokens": 10, "output_tokens": 5},
+            )
+        self.repair_prompt = messages[-1].content
+        return LLMResponse(
+            content=(
+                "The evaluation improved accuracy by 18%. "
+                "[cite](turn0block0)"
+            ),
+            usage={"input_tokens": 7, "output_tokens": 3},
+        )
+
+
 async def demo_search(_: BaseModel) -> ToolExecutionResult:
     evidence = Evidence(
         id="ev_demo",
@@ -197,7 +229,7 @@ def test_agent_loop_persists_evidence_events_and_answer(tmp_path: Path) -> None:
 
     result = asyncio.run(harness.run("What changed?", thread_id="thread-1"))
 
-    assert result.validation.valid
+    assert result.validation.annotation_valid
     assert result.content[0].text == "The evaluation improved accuracy by 18%."
     assert result.content[0].annotations[0].url == "https://example.test/evidence"
     assert result.usage == {"input_tokens": 30, "output_tokens": 13}
@@ -256,7 +288,7 @@ def test_direct_route_withholds_tools_even_from_a_tool_hungry_model(tmp_path: Pa
     assert llm.tools_seen == []
     assert result.turns == 1
     assert result.content[0].text == "事件溯源把状态变化记录为不可变事件序列。"
-    assert result.validation.valid
+    assert result.validation.annotation_valid
     assert not result.validation.warnings
     events = store.list_events("direct")
     route = next(event for event in events if event["type"] == "routing_decision")
@@ -294,7 +326,7 @@ def test_research_and_thinking_modes_change_run_policy(tmp_path: Path) -> None:
         )
     )
 
-    assert result.validation.valid
+    assert result.validation.annotation_valid
     assert llm.first_tool_names == {"demo_search"}
     assert "Deep research mode is enabled" in llm.first_system_prompt
     assert "Deep thinking mode is enabled" in llm.first_system_prompt
@@ -307,6 +339,47 @@ def test_research_and_thinking_modes_change_run_policy(tmp_path: Path) -> None:
         "run_mode": "research",
         "thinking_mode": True,
     }
+    store.close()
+
+
+def test_missing_citations_are_not_repaired_after_stream_completion(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteStore(tmp_path / "citation-repair.db")
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            name="demo_search",
+            description="Search demo evidence",
+            input_model=SearchInput,
+            handler=demo_search,
+            kind="retrieval",
+        )
+    )
+    llm = MissingCitationLLM()
+    harness = AgentHarness(
+        llm=llm,
+        tools=tools,
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+    )
+
+    result = asyncio.run(
+        harness.run(
+            "Search sources for the reported improvement.",
+            thread_id="citation-repair",
+        )
+    )
+
+    assert llm.calls == 2
+    assert llm.repair_prompt == ""
+    assert result.content[0].text == "The evaluation improved accuracy by 18%."
+    assert "[]" not in result.content[0].text
+    assert result.content[0].annotations == []
+    assert result.citations == []
+    assert not result.validation.annotation_valid
+    assert result.validation.evidence_status == "warning"
+    assert result.usage == {"input_tokens": 10, "output_tokens": 5}
     store.close()
 
 
@@ -381,7 +454,8 @@ def test_turn_budget_reserves_a_final_answer_instead_of_failing(tmp_path: Path) 
 
     assert result.turns == 3
     assert not llm.final_turn_had_tools
-    assert not result.validation.valid
+    assert result.validation.annotation_valid
+    assert result.validation.evidence_status == "warning"
     assert result.citations == []
     assert result.content[0].text == "I did not finish the sourced answer."
     assert any("Execution budget reached" in item for item in result.validation.warnings)
@@ -391,7 +465,9 @@ def test_turn_budget_reserves_a_final_answer_instead_of_failing(tmp_path: Path) 
     store.close()
 
 
-def test_invalid_final_answer_is_returned_without_a_review_pass(tmp_path: Path) -> None:
+def test_uncited_answer_does_not_trigger_hidden_model_repair(
+    tmp_path: Path,
+) -> None:
     class UncitedAnswerLLM:
         def __init__(self):
             self.calls = 0
@@ -433,8 +509,10 @@ def test_invalid_final_answer_is_returned_without_a_review_pass(tmp_path: Path) 
     assert llm.calls == 2
     assert result.turns == 2
     assert result.content[0].text == "The evaluation improved accuracy by 18%."
-    assert not result.validation.valid
+    assert result.validation.annotation_valid
+    assert result.validation.evidence_status == "warning"
     assert result.citations == []
+    assert result.content[0].annotations == []
     assert [
         event["type"] for event in store.list_events("no-review")
     ].count("llm_message") == 2
@@ -464,7 +542,7 @@ def test_tool_budget_forces_graceful_finalization(tmp_path: Path) -> None:
     result = asyncio.run(harness.run("Find sources.", thread_id="tool-budget"))
 
     assert result.turns == 2
-    assert not result.validation.valid
+    assert not result.validation.annotation_valid
     assert "没有取得足够的可引用证据" in result.content[0].text
     events = store.list_events("tool-budget")
     assert "run_failed" not in [event["type"] for event in events]
@@ -475,4 +553,121 @@ def test_tool_budget_forces_graceful_finalization(tmp_path: Path) -> None:
         and event["payload"].get("metadata", {}).get("reason") == "tool_budget_reached"
     ]
     assert len(rejected) == 1
+    store.close()
+
+
+def test_streamed_annotation_event_precedes_completion_and_matches_final_output(
+    tmp_path: Path,
+) -> None:
+    from app.models import LLMStreamChunk
+
+    class StreamingCitationLLM:
+        def __init__(self):
+            self.stream_calls = 0
+            self.complete_calls = 0
+
+        async def complete(self, messages, tools):
+            self.complete_calls += 1
+            raise AssertionError("streaming run must not invoke hidden completion or repair")
+
+        async def stream(self, messages, tools):
+            self.stream_calls += 1
+            if self.stream_calls % 2 == 1:
+                yield LLMStreamChunk(
+                    type="final",
+                    response=LLMResponse(
+                        tool_calls=[
+                            ToolCall(
+                                id=f"search-{self.stream_calls}",
+                                name="demo_search",
+                                arguments={"query": "agentic rag"},
+                            )
+                        ],
+                        stop_reason="tool_use",
+                    ),
+                )
+                return
+
+            marker = citation_marker("turn0block0")
+            chunks = [
+                "The evaluation improved accuracy by 18%. ",
+                marker[:3],
+                marker[3:-2],
+                marker[-2:],
+            ]
+            for chunk in chunks:
+                yield LLMStreamChunk(type="text_delta", text=chunk)
+            yield LLMStreamChunk(
+                type="final",
+                response=LLMResponse(
+                    content="".join(chunks),
+                    stop_reason="end_turn",
+                ),
+            )
+
+    store = SQLiteStore(tmp_path / "streamed-citation.db")
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            name="demo_search",
+            description="Search demo evidence",
+            input_model=SearchInput,
+            handler=demo_search,
+            kind="retrieval",
+        )
+    )
+    llm = StreamingCitationLLM()
+    harness = AgentHarness(
+        llm=llm,
+        tools=tools,
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+    )
+
+    first = asyncio.run(
+        harness.run(
+            "Find the reported improvement.",
+            thread_id="streamed-citation",
+            retrieval_mode="always",
+        )
+    )
+    second = asyncio.run(
+        harness.run(
+            "What was the percentage again?",
+            thread_id="streamed-citation",
+            retrieval_mode="always",
+        )
+    )
+
+    assert llm.stream_calls == 4
+    assert llm.complete_calls == 0
+    assert first.content[0].annotations
+    assert second.content[0].annotations
+
+    events = store.list_events("streamed-citation")
+    for run_id, result in ((first.run_id, first), (second.run_id, second)):
+        run_events = [event for event in events if event["run_id"] == run_id]
+        visible = "".join(
+            event["payload"]["delta"]
+            for event in run_events
+            if event["type"] == "assistant_delta"
+        )
+        annotation_events = [
+            event
+            for event in run_events
+            if event["type"] == "response.output_text.annotation.added"
+        ]
+        assert visible == result.content[0].text
+        assert len(annotation_events) == 1
+        assert annotation_events[0]["payload"]["annotation"] == (
+            result.content[0].annotations[0].model_dump(mode="json")
+        )
+        assert run_events.index(annotation_events[0]) < next(
+            index
+            for index, event in enumerate(run_events)
+            if event["type"] == "answer_completed"
+        )
+        assert "[]" not in visible
+        assert CITATION_START not in visible
+
     store.close()

@@ -171,3 +171,103 @@ def test_broker_overflow_requests_durable_resync() -> None:
     broker.publish(second)
 
     assert queue.get_nowait() is None
+
+
+class StreamingMalformedCitationPlaceholderLLM:
+    async def stream(self, messages, tools):
+        answer = "TGEV 刺突蛋白配体 [cite]..."
+        # This boundary used to leak ``[cite]`` into the live Cordis text
+        # projection while final compilation removed it.
+        yield LLMStreamChunk(type="text_delta", text=answer[:-5])
+        yield LLMStreamChunk(type="text_delta", text=answer[-5:])
+        yield LLMStreamChunk(
+            type="final",
+            response=LLMResponse(content=answer, stop_reason="end_turn"),
+        )
+
+    async def complete(self, messages, tools):
+        raise AssertionError("The non-streaming fallback should not run")
+
+
+def test_cordis_stream_text_matches_committed_text_for_malformed_placeholder(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "malformed-placeholder.db")
+    harness = AgentHarness(
+        llm=StreamingMalformedCitationPlaceholderLLM(),
+        tools=ToolRegistry(),
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+        max_turns=3,
+    )
+
+    result = asyncio.run(
+        harness.run(
+            "Give a direct answer.",
+            thread_id="session-malformed-placeholder",
+            user_id="user-a",
+            require_sources=False,
+        )
+    )
+
+    deltas = [
+        event["payload"]["delta"]
+        for event in store.list_events("session-malformed-placeholder", user_id="user-a")
+        if event["type"] == "assistant_delta"
+    ]
+    assert "".join(deltas) == result.content[0].text == "TGEV 刺突蛋白配体..."
+    assert "run_failed" not in [
+        event["type"] for event in store.list_events("session-malformed-placeholder", user_id="user-a")
+    ]
+    store.close()
+
+
+class StreamingPubMedTextualCitationLLM:
+    async def stream(self, messages, tools):
+        claim = (
+            "Accurate Generation of Conformational Ensembles for Intrinsically "
+            "Disordered Proteins with IDPFold（2025，PMID 41082321）——用扩散模型"
+            "直接从序列生成固有无序蛋白的构象系综，评估精度优于现有生成式深度学习方法。"
+        )
+        answer = f"{claim}（cite: turn0block8）"
+        split = answer.index("turn0block8") + 1
+        yield LLMStreamChunk(type="text_delta", text=answer[:split])
+        yield LLMStreamChunk(type="text_delta", text=answer[split:])
+        yield LLMStreamChunk(
+            type="final",
+            response=LLMResponse(content=answer, stop_reason="end_turn"),
+        )
+
+    async def complete(self, messages, tools):
+        raise AssertionError("The non-streaming fallback should not run")
+
+
+def test_pubmed_followup_textual_citation_never_leaks_or_breaks_commit(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "pubmed-textual-citation.db")
+    harness = AgentHarness(
+        llm=StreamingPubMedTextualCitationLLM(),
+        tools=ToolRegistry(),
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+        max_turns=3,
+    )
+
+    result = asyncio.run(
+        harness.run(
+            "追问 PubMed 结果。",
+            thread_id="session-pubmed-textual-citation",
+            user_id="user-a",
+            require_sources=False,
+        )
+    )
+
+    events = store.list_events("session-pubmed-textual-citation", user_id="user-a")
+    streamed = "".join(
+        event["payload"]["delta"]
+        for event in events
+        if event["type"] == "assistant_delta"
+    )
+    assert streamed == result.content[0].text
+    assert "cite:" not in streamed
+    assert "turn0block8" not in streamed
+    assert result.content[0].annotations == []
+    assert "run_failed" not in [event["type"] for event in events]
+    store.close()

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 from app.models import (
     Citation,
@@ -14,26 +14,49 @@ from app.models import (
 )
 
 
-# OpenAI's recommended citation-marker grammar for custom retrieval tools.
+# OpenAI custom-retrieval private citation marker grammar.
 CITATION_START = "\ue200"
 CITATION_DELIMITER = "\ue202"
 CITATION_STOP = "\ue201"
 SOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 LINE_LOCATOR_RE = re.compile(r"^L\d+(?:-L\d+)?$")
-CITATION_PATTERN = re.compile(
-    rf"{re.escape(CITATION_START)}"
-    rf"(?P<family>cite)"
-    rf"{re.escape(CITATION_DELIMITER)}"
-    rf"(?P<body>.*?)"
-    rf"{re.escape(CITATION_STOP)}",
-    re.DOTALL,
-)
 RAW_SOURCE_ID_RE = re.compile(r"(?<!\w)turn\d+(?:block|file|url)\d+(?!\w)")
-NONCANONICAL_CITATION_PATTERNS = (
-    re.compile(r"\[cite\](?P<body>.*?)\[/cite\]", re.IGNORECASE | re.DOTALL),
-    re.compile(r"\[\]\(\s*cite\s+(?P<body>[^)]*?)\)", re.IGNORECASE | re.DOTALL),
+# Some providers emit a textual citation wrapper instead of the private marker.
+# It is never trusted as a citation; the whole wrapper is consumed atomically so
+# raw source IDs cannot leak out as ``(cite: )`` after the ID scrubber runs.
+MALFORMED_PAREN_CITATION_RE = re.compile(
+    r"[\(\uff08]\s*cite\s*:\s*"
+    r"(?:turn\d+(?:block|file|url)\d+(?:\s*,\s*turn\d+(?:block|file|url)\d+)*\s*)?"
+    r"[\)\uff09]",
+    re.IGNORECASE,
 )
-
+BARE_CITATION_PLACEHOLDER_RE = re.compile(r"(?<![A-Za-z0-9_])cite(?![A-Za-z0-9_])")
+# These are not citation data. They are malformed render placeholders that must
+# be consumed at the same protocol boundary as private markers.
+MALFORMED_PLACEHOLDER_TOKENS = ("[]", "[cite]", "[()]", "(cite: )", "（cite: ）")
+MALFORMED_PLACEHOLDER_PREFIXES = tuple(
+    sorted(
+        {
+            token[:index]
+            for token in MALFORMED_PLACEHOLDER_TOKENS
+            for index in range(1, len(token))
+        },
+        key=len,
+        reverse=True,
+    )
+)
+RAW_SOURCE_PREFIX_RE = re.compile(r"(?<!\w)(?:t|tu|tur|turn[A-Za-z0-9_-]*)$")
+# Some model prompts or providers use an XML-like citation tag. It is not the
+# OpenAI citation-marker protocol, so never turn it into a citation implicitly;
+# consume it at this same boundary to prevent protocol text leaking to the UI.
+MALFORMED_XML_CITATION_RE = re.compile(
+    r"<cite\b[^<>]*\bsource\s*=\s*(?:\"[^\"]*\"|'[^']*')[^<>]*>",
+    re.IGNORECASE | re.DOTALL,
+)
+MALFORMED_XML_CITATION_CLOSE_RE = re.compile(r"</cite\s*>", re.IGNORECASE)
+XML_CITATION_PREFIX_RE = re.compile(
+    r"<cite\b[^<>]*$", re.IGNORECASE | re.DOTALL
+)
 
 @dataclass(frozen=True, slots=True)
 class CitationSource:
@@ -44,10 +67,33 @@ class CitationSource:
 @dataclass(frozen=True, slots=True)
 class ParsedCitation:
     raw: str
-    source_ids: list[str]
+    source_ids: tuple[str, ...]
     locator: str | None
     start: int
     end: int
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedCitation:
+    source_ids: tuple[str, ...]
+    locator: str | None
+    claim: str
+    start_index: int
+    end_index: int
+
+
+@dataclass(frozen=True, slots=True)
+class VisibleTextDelta:
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class CitationAnnotationAdded:
+    annotation_index: int
+    annotation: UrlCitationAnnotation
+
+
+CitationStreamOperation = VisibleTextDelta | CitationAnnotationAdded
 
 
 @dataclass(slots=True)
@@ -57,7 +103,26 @@ class CompiledCitations:
     validation: CitationValidation
 
 
+@dataclass(slots=True)
+class _ProtocolIssues:
+    invalid_source_ids: list[str] = field(default_factory=list)
+    malformed_markers: list[str] = field(default_factory=list)
+    raw_source_mentions: list[str] = field(default_factory=list)
+    unsafe_source_ids: list[str] = field(default_factory=list)
+
+    def add_malformed(self, reason: str) -> None:
+        if reason not in self.malformed_markers:
+            self.malformed_markers.append(reason)
+
+
 def citation_marker(*source_ids: str, locator: str | None = None) -> str:
+    """Encode one canonical OpenAI private citation marker."""
+    if not source_ids:
+        raise ValueError("a citation marker requires at least one source ID")
+    if any(not SOURCE_ID_RE.fullmatch(source_id) for source_id in source_ids):
+        raise ValueError("citation source IDs may contain only letters, digits, '_' and '-'")
+    if locator is not None and not LINE_LOCATOR_RE.fullmatch(locator):
+        raise ValueError("citation locator must use Lx or Lx-Ly syntax")
     fields = ["cite", *source_ids]
     if locator is not None:
         fields.append(locator)
@@ -65,118 +130,451 @@ def citation_marker(*source_ids: str, locator: str | None = None) -> str:
 
 
 def citation_instructions() -> str:
-    """Prompt fragment matching OpenAI's official custom-retrieval guidance."""
-    example = citation_marker("turn0block0")
-    multiple_example = citation_marker("turn0block0", "turn0block1")
+    """Prompt contract from OpenAI's custom-retrieval citation format."""
+    one = citation_marker("turn0block0")
+    many = citation_marker("turn0block0", "turn0block1")
     return f"""## Citations
 
-Retrieval tool results contain citable blocks. Each block is identified by the source
-reference ID in its `Citation Marker` (for example, `turn0block0`).
+Retrieved blocks expose a private `Citation Marker`. When a retrieved block supports
+an answer claim, copy its marker exactly after the supported claim.
 
-Citations are references to those retrieved blocks. A citation to one source must be
-written exactly as `{CITATION_START}cite{CITATION_DELIMITER}turn\\d+block\\d+{CITATION_STOP}`
-(for example, `{example}`). A citation to multiple sources must use one marker with
-source IDs separated by `{CITATION_DELIMITER}` (for example, `{multiple_example}`).
-
-- Place citations at the end of the supported sentence, after punctuation.
-- Cite only retrieved blocks that directly support the claim.
-- Never invent source IDs or locators that were not returned by a tool.
-- Never write a source reference ID verbatim outside a citation marker.
-- Never use `[cite]...[/cite]`, `[](cite ...)`, Markdown links, footnotes, or any
-  other citation syntax. Only the private marker syntax above is valid.
-- Do not put citations inside Markdown bold, italics, links, or code fences.
-- A citation outside a code fence must not share a line with the closing fence.
+- One source: `{one}`
+- Multiple sources in one citation: `{many}`
+- Place citations after the claim's punctuation.
+- Use only source IDs returned by tools in this run.
+- Never expose source IDs as ordinary text.
+- Never use Markdown links, raw source URLs, footnotes, `[cite]`, `cite`, empty `[]`,
+  or textual `(cite: turn0block0)` / `（cite: turn0block0）` placeholders as citations.
+  Only the private marker grammar above is valid; the source ID alone is invalid.
+- If no retrieved block supports a claim, omit the claim or explicitly say that the
+  retrieved evidence is insufficient.
+- Keep citation markers outside Markdown emphasis, links, and code fences.
 """
 
 
-def normalize_model_citations(text: str) -> tuple[str, bool]:
-    """Normalize known provider deviations into the official private grammar."""
-    normalized = text
-    changed = False
-
-    def replace(match: re.Match[str]) -> str:
-        nonlocal changed
-        changed = True
-        source_ids = list(dict.fromkeys(RAW_SOURCE_ID_RE.findall(match.group("body"))))
-        return citation_marker(*source_ids) if source_ids else ""
-
-    for pattern in NONCANONICAL_CITATION_PATTERNS:
-        normalized = pattern.sub(replace, normalized)
-    marker_before_punctuation = re.compile(
-        rf"(?P<marker>{re.escape(CITATION_START)}cite"
-        rf"{re.escape(CITATION_DELIMITER)}.*?{re.escape(CITATION_STOP)})"
-        r"(?P<punctuation>[。！？.!?])",
-        re.DOTALL,
-    )
-    normalized, moved = marker_before_punctuation.subn(
-        r"\g<punctuation>\g<marker>", normalized
-    )
-    changed = changed or moved > 0
-    return normalized, changed
-
-
-class CitationStreamFilter:
-    """Hide canonical and known noncanonical citation syntax across stream chunks."""
-
-    _starts = (
-        (CITATION_START, CITATION_STOP),
-        ("[cite]", "[/cite]"),
-        ("[](cite", ")"),
+def _parse_marker(raw: str, start: int = 0) -> ParsedCitation | None:
+    if not raw.startswith(CITATION_START) or not raw.endswith(CITATION_STOP):
+        return None
+    body = raw[len(CITATION_START) : -len(CITATION_STOP)]
+    fields = body.split(CITATION_DELIMITER)
+    if len(fields) < 2 or fields[0] != "cite":
+        return None
+    values = fields[1:]
+    locator = values[-1] if values and LINE_LOCATOR_RE.fullmatch(values[-1]) else None
+    source_ids = values[:-1] if locator is not None else values
+    if not source_ids or any(not SOURCE_ID_RE.fullmatch(value) for value in source_ids):
+        return None
+    deduped = tuple(dict.fromkeys(source_ids))
+    return ParsedCitation(
+        raw=raw,
+        source_ids=deduped,
+        locator=locator,
+        start=start,
+        end=start + len(raw),
     )
 
-    def __init__(self) -> None:
+
+def extract_citations(text: str) -> list[ParsedCitation]:
+    """Extract only complete canonical private citation markers."""
+    parsed: list[ParsedCitation] = []
+    cursor = 0
+    while True:
+        start = text.find(CITATION_START, cursor)
+        if start < 0:
+            break
+        stop = text.find(CITATION_STOP, start + 1)
+        if stop < 0:
+            break
+        raw = text[start : stop + 1]
+        marker = _parse_marker(raw, start)
+        if marker is not None:
+            parsed.append(marker)
+        cursor = stop + 1
+    return parsed
+
+
+def _safe_http_url(url: str | None) -> bool:
+    if not url:
+        return False
+    parsed = urlparse(url)
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+
+def _preceding_claim(text: str) -> tuple[str, int, int]:
+    end = len(text.rstrip())
+    if end == 0:
+        return "", 0, 0
+    candidates = [text.rfind("\n", 0, end)]
+    for punctuation in ("。", "！", "？"):
+        candidates.append(text.rfind(punctuation, 0, max(0, end - 1)))
+    for punctuation in (". ", "! ", "? "):
+        candidates.append(text.rfind(punctuation, 0, max(0, end - 1)))
+    start = max(candidates) + 1
+    while start < end and text[start].isspace():
+        start += 1
+    markdown_prefix = re.match(r"[#>*\-\d.\s]+", text[start:end])
+    if markdown_prefix:
+        start += markdown_prefix.end()
+    return re.sub(r"\s+", " ", text[start:end]).strip()[-500:], start, end
+
+
+class CitationStreamDecoder:
+    """Decode OpenAI private citation markers into visible text and annotations.
+
+    The decoder is the single protocol boundary for both live streaming and final
+    compilation. Private markers, raw source IDs, malformed private characters, and
+    empty citation placeholders never become user-visible output.
+    """
+
+    def __init__(self, sources: dict[str, CitationSource]):
+        self.sources = sources
         self._pending = ""
-        self._stop: str | None = None
+        self._raw_parts: list[str] = []
+        self._visible_parts: list[str] = []
+        self._visible_length = 0
+        self._annotations: list[UrlCitationAnnotation] = []
+        self._resolved: list[ResolvedCitation] = []
+        self._cited_source_ids: list[str] = []
+        self._issues = _ProtocolIssues()
+        self._finished = False
 
-    def feed(self, text: str) -> str:
-        self._pending += text
-        visible: list[str] = []
+    @property
+    def raw_text(self) -> str:
+        return "".join(self._raw_parts)
+
+    @property
+    def text(self) -> str:
+        return "".join(self._visible_parts)
+
+    @property
+    def annotations(self) -> list[UrlCitationAnnotation]:
+        return list(self._annotations)
+
+    @property
+    def resolved_citations(self) -> list[ResolvedCitation]:
+        return list(self._resolved)
+
+    @property
+    def cited_source_ids(self) -> list[str]:
+        return list(dict.fromkeys(self._cited_source_ids))
+
+    @property
+    def invalid_source_ids(self) -> list[str]:
+        return list(dict.fromkeys(self._issues.invalid_source_ids))
+
+    @property
+    def malformed_markers(self) -> list[str]:
+        return list(self._issues.malformed_markers)
+
+    @property
+    def raw_source_mentions(self) -> list[str]:
+        return list(dict.fromkeys(self._issues.raw_source_mentions))
+
+    @property
+    def unsafe_source_ids(self) -> list[str]:
+        return list(dict.fromkeys(self._issues.unsafe_source_ids))
+
+    def feed(self, chunk: str) -> list[CitationStreamOperation]:
+        if self._finished:
+            raise RuntimeError("citation stream decoder is already finished")
+        if not chunk:
+            return []
+        self._raw_parts.append(chunk)
+        self._pending += chunk
+        return self._drain(final=False)
+
+    def finish(self) -> list[CitationStreamOperation]:
+        if self._finished:
+            return []
+        self._finished = True
+        return self._drain(final=True)
+
+    def _append_text(
+        self, value: str, operations: list[CitationStreamOperation]
+    ) -> None:
+        if not value:
+            return
+        self._visible_parts.append(value)
+        self._visible_length += len(value)
+        operations.append(VisibleTextDelta(value))
+
+    def _visible_text(self) -> str:
+        return "".join(self._visible_parts)
+
+    @staticmethod
+    def _possible_xml_citation_prefix(value: str) -> tuple[int, str] | None:
+        position = value.lower().rfind("<cite")
+        if position < 0:
+            return None
+        suffix = value[position:]
+        if ">" in suffix or not XML_CITATION_PREFIX_RE.fullmatch(suffix):
+            return None
+        return position, suffix
+
+    @staticmethod
+    def _possible_parenthetical_prefix(value: str) -> tuple[int, str] | None:
+        """Return the start of an unfinished textual citation wrapper.
+
+        A provider may split ``(cite: turn0block0)`` across arbitrary stream
+        chunks.  The prefix must stay buffered; otherwise the generic ``cite``
+        and raw-source scrubbers would emit a visible fragment before the
+        closing parenthesis arrives.
+        """
+        starts = [position for position in (value.rfind("("), value.rfind("（")) if position >= 0]
+        if not starts:
+            return None
+        position = max(starts)
+        suffix = value[position:]
+        if ")" in suffix or "）" in suffix:
+            return None
+        if re.fullmatch(r"[\(\uff08]\s*c(?:i(?:t(?:e(?:\s*:\s*)?)?)?)?", suffix, re.IGNORECASE):
+            return position, suffix
+        source_prefix = r"t(?:u(?:r(?:n[0-9A-Za-z_-]*)?)?)?"
+        if re.fullmatch(
+            rf"[\(\uff08]\s*cite\s*:\s*"
+            rf"(?:{source_prefix}(?:\s*,\s*(?:{source_prefix})?)*)?",
+            suffix,
+            re.IGNORECASE,
+        ):
+            return position, suffix
+        return None
+
+    @classmethod
+    def _incomplete_plain_start(cls, value: str) -> int:
+        hold = len(value)
+        trailing_whitespace = re.search(r"\s+$", value)
+        if trailing_whitespace is not None:
+            hold = min(hold, trailing_whitespace.start())
+        for prefix in MALFORMED_PLACEHOLDER_PREFIXES + ("<", "<c", "<ci", "<cit", "<cite", "c", "ci", "cit"):
+            if value.endswith(prefix):
+                prefix_start = len(value) - len(prefix)
+                # Hold the whole candidate, including the whitespace before it,
+                # until the next chunk tells us whether it is a malformed
+                # citation placeholder or ordinary prose.
+                while prefix_start > 0 and value[prefix_start - 1].isspace():
+                    prefix_start -= 1
+                hold = min(hold, prefix_start)
+        xml_prefix = cls._possible_xml_citation_prefix(value)
+        if xml_prefix is not None:
+            hold = min(hold, xml_prefix[0])
+        paren_prefix = cls._possible_parenthetical_prefix(value)
+        if paren_prefix is not None:
+            hold = min(hold, paren_prefix[0])
+        raw_prefix = RAW_SOURCE_PREFIX_RE.search(value)
+        if raw_prefix is not None:
+            hold = min(hold, raw_prefix.start())
+        return hold
+
+    def _next_special(self, value: str) -> tuple[int, str, re.Match[str] | None] | None:
+        candidates: list[tuple[int, str, re.Match[str] | None]] = []
+        for token, kind in (
+            (CITATION_START, "marker"),
+            (CITATION_DELIMITER, "private"),
+            (CITATION_STOP, "private"),
+            ("[]", "empty"),
+            ("[cite]", "bracket-cite"),
+            ("[()]", "bracket-empty"),
+        ):
+            position = value.find(token)
+            if position >= 0:
+                candidates.append((position, kind, None))
+        xml_match = MALFORMED_XML_CITATION_RE.search(value)
+        if xml_match is not None:
+            candidates.append((xml_match.start(), "xml-cite", xml_match))
+        xml_close_match = MALFORMED_XML_CITATION_CLOSE_RE.search(value)
+        if xml_close_match is not None:
+            candidates.append((xml_close_match.start(), "xml-cite-close", xml_close_match))
+        xml_prefix = self._possible_xml_citation_prefix(value)
+        if xml_prefix is not None:
+            candidates.append((xml_prefix[0], "incomplete-xml-cite", None))
+        paren_match = MALFORMED_PAREN_CITATION_RE.search(value)
+        if paren_match is not None:
+            candidates.append((paren_match.start(), "paren-cite", paren_match))
+        incomplete_paren = self._possible_parenthetical_prefix(value)
+        if incomplete_paren is not None:
+            candidates.append((incomplete_paren[0], "incomplete-paren-cite", None))
+        raw_match = RAW_SOURCE_ID_RE.search(value)
+        if raw_match is not None:
+            candidates.append((raw_match.start(), "raw-source", raw_match))
+        bare_cite = BARE_CITATION_PLACEHOLDER_RE.search(value)
+        if bare_cite is not None:
+            # Keep ``[cite`` atomic when the closing bracket is in a later
+            # chunk. Otherwise the bare-word matcher would emit ``cite`` and
+            # make streaming text differ from final compilation.
+            bracket_start = value.rfind("[", 0, bare_cite.start())
+            bracket_prefix = value[bracket_start : bare_cite.end()] if bracket_start >= 0 else ""
+            xml_start = value.lower().rfind("<cite", 0, bare_cite.start() + 1)
+            inside_xml_tag = xml_start >= 0 and ">" not in value[xml_start : bare_cite.end()]
+            if (
+                bracket_prefix not in MALFORMED_PLACEHOLDER_PREFIXES
+                and bracket_prefix != "[cite]"
+                and not inside_xml_tag
+            ):
+                candidates.append((bare_cite.start(), "bare-cite", bare_cite))
+        return min(candidates, key=lambda item: item[0]) if candidates else None
+
+    def _drain(self, *, final: bool) -> list[CitationStreamOperation]:
+        operations: list[CitationStreamOperation] = []
         while self._pending:
-            if self._stop is not None:
-                stop_at = self._pending.find(self._stop)
-                if stop_at >= 0:
-                    self._pending = self._pending[stop_at + len(self._stop) :]
-                    self._stop = None
-                    continue
-                keep = min(len(self._pending), len(self._stop) - 1)
-                self._pending = self._pending[-keep:] if keep else ""
-                break
-
-            found = [
-                (self._pending.find(start), start, stop)
-                for start, stop in self._starts
-                if self._pending.find(start) >= 0
-            ]
-            if found:
-                start_at, start, stop = min(found, key=lambda item: item[0])
-                visible.append(self._pending[:start_at])
-                self._pending = self._pending[start_at + len(start) :]
-                self._stop = stop
+            special = self._next_special(self._pending)
+            if special is None:
+                cutoff = len(self._pending) if final else self._incomplete_plain_start(self._pending)
+                self._append_text(self._pending[:cutoff], operations)
+                self._pending = self._pending[cutoff:]
+                if cutoff == 0 or not final:
+                    break
                 continue
 
-            keep = max(
-                (
-                    length
-                    for start, _ in self._starts
-                    for length in range(1, min(len(start), len(self._pending)) + 1)
-                    if self._pending.endswith(start[:length])
-                ),
-                default=0,
-            )
-            emit_end = len(self._pending) - keep
-            visible.append(self._pending[:emit_end])
-            self._pending = self._pending[emit_end:]
-            break
-        return "".join(visible)
+            position, kind, match = special
+            if position > 0:
+                prefix = self._pending[:position]
+                trim_before = kind in {
+                    "marker",
+                    "empty",
+                    "bracket-cite",
+                    "bracket-empty",
+                    "paren-cite",
+                    "incomplete-paren-cite",
+                    "xml-cite",
+                    "xml-cite-close",
+                    "incomplete-xml-cite",
+                }
+                if kind == "bare-cite":
+                    trim_before = (self._visible_text() + prefix).rstrip().endswith(
+                        ("。", "！", "？", ".", "!", "?", ":", "：")
+                    )
+                self._append_text(prefix.rstrip() if trim_before else prefix, operations)
+                self._pending = self._pending[position:]
+                continue
 
-    def finish(self) -> str:
-        if self._stop is not None:
-            self._pending = ""
-            self._stop = None
-            return ""
-        visible = self._pending
-        self._pending = ""
-        return visible
+            if kind == "empty":
+                self._issues.add_malformed("empty citation placeholder was suppressed")
+                self._pending = self._pending[2:]
+                continue
+
+            if kind in {"bracket-cite", "bracket-empty"}:
+                self._issues.add_malformed("noncanonical citation placeholder was suppressed")
+                token = "[cite]" if kind == "bracket-cite" else "[()]"
+                self._pending = self._pending[len(token) :]
+                continue
+
+            if kind == "xml-cite":
+                assert match is not None
+                self._issues.add_malformed("noncanonical XML citation tag was suppressed")
+                self._issues.raw_source_mentions.extend(RAW_SOURCE_ID_RE.findall(match.group(0)))
+                self._pending = self._pending[match.end() :]
+                continue
+
+            if kind == "xml-cite-close":
+                assert match is not None
+                self._issues.add_malformed("noncanonical XML citation tag was suppressed")
+                self._pending = self._pending[match.end() :]
+                continue
+
+            if kind == "incomplete-xml-cite":
+                if not final:
+                    break
+                self._issues.add_malformed(
+                    "incomplete noncanonical XML citation tag was suppressed"
+                )
+                self._issues.raw_source_mentions.extend(RAW_SOURCE_ID_RE.findall(self._pending))
+                self._pending = ""
+                continue
+
+            if kind == "paren-cite":
+                assert match is not None
+                self._issues.add_malformed("noncanonical citation placeholder was suppressed")
+                self._issues.raw_source_mentions.extend(RAW_SOURCE_ID_RE.findall(match.group(0)))
+                self._pending = self._pending[match.end() :]
+                continue
+
+            if kind == "incomplete-paren-cite":
+                if not final:
+                    break
+                self._issues.add_malformed("incomplete citation placeholder was suppressed")
+                self._issues.raw_source_mentions.extend(RAW_SOURCE_ID_RE.findall(self._pending))
+                self._pending = ""
+                continue
+
+            if kind == "bare-cite":
+                assert match is not None
+                if not final and match.end() == len(self._pending):
+                    break
+                prior = self._visible_text().rstrip()
+                if prior.endswith(("。", "！", "？", ".", "!", "?", ":", "：")):
+                    self._issues.add_malformed("noncanonical citation placeholder was suppressed")
+                    self._pending = self._pending[len(match.group(0)) :]
+                    continue
+                self._append_text(match.group(0), operations)
+                self._pending = self._pending[len(match.group(0)) :]
+                continue
+
+            if kind == "raw-source":
+                assert match is not None
+                source_id = match.group(0)
+                self._issues.raw_source_mentions.append(source_id)
+                self._pending = self._pending[len(source_id) :]
+                continue
+
+            if kind == "private":
+                self._issues.add_malformed("stray private citation character was suppressed")
+                self._pending = self._pending[1:]
+                continue
+
+            stop = self._pending.find(CITATION_STOP, 1)
+            if stop < 0:
+                if final:
+                    self._issues.add_malformed("incomplete private citation marker was suppressed")
+                    self._pending = ""
+                break
+
+            raw = self._pending[: stop + 1]
+            self._pending = self._pending[stop + 1 :]
+            marker = _parse_marker(raw)
+            if marker is None:
+                self._issues.add_malformed("invalid private citation marker was suppressed")
+                continue
+
+            missing = [source_id for source_id in marker.source_ids if source_id not in self.sources]
+            if missing:
+                self._issues.invalid_source_ids.extend(missing)
+                continue
+
+            claim, start_index, end_index = _preceding_claim(self._visible_text())
+            if not claim or end_index <= start_index:
+                self._issues.add_malformed("citation marker without a preceding claim was suppressed")
+                continue
+
+            self._resolved.append(
+                ResolvedCitation(
+                    source_ids=marker.source_ids,
+                    locator=marker.locator,
+                    claim=claim,
+                    start_index=start_index,
+                    end_index=end_index,
+                )
+            )
+            self._cited_source_ids.extend(marker.source_ids)
+            for source_id in marker.source_ids:
+                evidence = self.sources[source_id].evidence
+                if not _safe_http_url(evidence.uri):
+                    self._issues.unsafe_source_ids.append(source_id)
+                    continue
+                annotation = UrlCitationAnnotation(
+                    start_index=start_index,
+                    end_index=end_index,
+                    url=evidence.uri,
+                    title=evidence.title,
+                )
+                annotation_index = len(self._annotations)
+                self._annotations.append(annotation)
+                operations.append(
+                    CitationAnnotationAdded(
+                        annotation_index=annotation_index,
+                        annotation=annotation,
+                    )
+                )
+        return operations
 
 
 def citable_tool_result(
@@ -184,343 +582,106 @@ def citable_tool_result(
     *,
     tool_invocation_index: int,
 ) -> tuple[str, dict[str, CitationSource]]:
-    """Represent retrieval evidence as OpenAI-recommended block-level sources."""
+    """Serialize retrieval evidence as uniquely addressable citable blocks."""
     if not result.evidence:
         return result.content, {}
 
-    sources: dict[str, CitationSource] = {}
+    source_map: dict[str, CitationSource] = {}
     blocks: list[str] = []
     for block_index, evidence in enumerate(result.evidence):
         source_id = f"turn{tool_invocation_index}block{block_index}"
-        sources[source_id] = CitationSource(source_id=source_id, evidence=evidence)
-        metadata = [
+        source_map[source_id] = CitationSource(source_id=source_id, evidence=evidence)
+        lines = [
+            f"[Block{block_index + 1}]",
             f"Citation Marker: {citation_marker(source_id)}",
             f"Title: {evidence.title}",
+            f"Source type: {evidence.source_type}",
         ]
         if evidence.uri:
-            metadata.append(f"URL: {evidence.uri}")
+            lines.append(f"URL: {evidence.uri}")
         if evidence.published_at:
-            metadata.append(f"Published: {evidence.published_at}")
+            lines.append(f"Published: {evidence.published_at}")
         if evidence.locator.label:
-            metadata.append(f"Locator: {evidence.locator.label}")
-        metadata.extend(("", f"[Block{block_index + 1}]", evidence.excerpt.strip()))
-        blocks.append("\n".join(metadata))
-    return "\n\n".join(blocks), sources
-
-
-def extract_citations(text: str) -> list[ParsedCitation]:
-    """Parse OpenAI citation markers while preserving their raw offsets."""
-    citations: list[ParsedCitation] = []
-    for match in CITATION_PATTERN.finditer(text):
-        parts = [
-            part.strip()
-            for part in match.group("body").split(CITATION_DELIMITER)
-            if part.strip()
-        ]
-        if not parts:
-            continue
-        locator = parts.pop() if LINE_LOCATOR_RE.fullmatch(parts[-1]) else None
-        source_ids = [part for part in parts if SOURCE_ID_RE.fullmatch(part)]
-        if not source_ids:
-            continue
-        citations.append(
-            ParsedCitation(
-                raw=match.group(0),
-                source_ids=list(dict.fromkeys(source_ids)),
-                locator=locator,
-                start=match.start(),
-                end=match.end(),
-            )
-        )
-    return citations
+            lines.append(f"Locator: {evidence.locator.label}")
+        lines.extend((f"Excerpt: {evidence.excerpt}", f"Summary: {evidence.summary}"))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks), source_map
 
 
 class CitationCompiler:
-    """Validate official model markers and emit OpenAI-style output annotations."""
+    """Compile canonical private markers into OpenAI-compatible output text."""
 
     def compile(
         self,
         answer: str,
         sources: dict[str, CitationSource],
     ) -> CompiledCitations:
-        answer, normalized_noncanonical = normalize_model_citations(answer)
-        parsed = extract_citations(answer)
+        decoder = CitationStreamDecoder(sources)
+        decoder.feed(answer)
+        decoder.finish()
+
         citations: list[Citation] = []
-        annotations: list[UrlCitationAnnotation] = []
-        cited_source_ids: list[str] = []
         cited_evidence_ids: list[str] = []
-        invalid_source_ids: list[str] = []
-        output_parts: list[str] = []
-        cursor = 0
-
-        for marker in parsed:
-            output_parts.append(answer[cursor : marker.start])
-            valid_ids = [source_id for source_id in marker.source_ids if source_id in sources]
-            invalid_source_ids.extend(
-                source_id for source_id in marker.source_ids if source_id not in sources
-            )
-            if valid_ids:
-                current_text = "".join(output_parts)
-                claim, start_index, end_index = self._preceding_claim(current_text)
-                items = [sources[source_id].evidence for source_id in valid_ids]
-                index = len(citations) + 1
-                citations.append(
-                    self._citation(
-                        citation_id=f"cit_{index:03d}",
-                        display_index=index,
-                        claim=claim,
-                        items=items,
-                        source_ids=valid_ids,
-                        start_index=start_index,
-                        end_index=end_index,
-                    )
+        for index, resolved in enumerate(decoder.resolved_citations, start=1):
+            items = [sources[source_id].evidence for source_id in resolved.source_ids]
+            cited_evidence_ids.extend(item.id for item in items)
+            primary = items[0]
+            citations.append(
+                Citation(
+                    id=f"citation_{index}",
+                    display_index=index,
+                    claim=resolved.claim,
+                    evidence_ids=[item.id for item in items],
+                    support_summary=" ".join(item.summary for item in items[:2])[:700],
+                    # Marker resolution proves reference integrity, not semantic entailment.
+                    verification_status="partial",
+                    source_title=primary.title if len(items) == 1 else f"{len(items)} sources",
+                    source_type=primary.source_type if len(items) == 1 else "multiple",
+                    locator_label=resolved.locator or primary.locator.label,
+                    open_url=primary.uri,
+                    source_ids=list(resolved.source_ids),
+                    start_index=resolved.start_index,
+                    end_index=resolved.end_index,
                 )
-                for item in items:
-                    if item.uri:
-                        annotations.append(
-                            UrlCitationAnnotation(
-                                start_index=start_index,
-                                end_index=end_index,
-                                url=item.uri,
-                                title=item.title,
-                            )
-                        )
-                cited_source_ids.extend(valid_ids)
-                cited_evidence_ids.extend(item.id for item in items)
-            cursor = marker.end
+            )
 
-        output_parts.append(answer[cursor:])
-        rendered = "".join(output_parts)
-
-        # Malformed private markers cannot become trusted annotations.
-        rendered = re.sub(
-            rf"{re.escape(CITATION_START)}.*?{re.escape(CITATION_STOP)}",
-            "",
-            rendered,
-            flags=re.DOTALL,
-        )
-        raw_source_mentions = RAW_SOURCE_ID_RE.findall(rendered)
-        rendered = RAW_SOURCE_ID_RE.sub("", rendered)
-        rendered, annotations, citations = self._trim_output(
-            rendered, annotations, citations
-        )
-
-        uncited_claims = self._find_uncited_factual_claims(answer)
         warnings: list[str] = []
         if sources and not citations:
-            warnings.append("Evidence was retrieved but the answer contains no valid citations.")
-        if uncited_claims:
-            warnings.append("Some number-bearing factual claims have no nearby citation.")
-        if invalid_source_ids:
-            warnings.append("The answer referenced source IDs that do not exist in this run.")
-        if raw_source_mentions:
-            warnings.append("The answer exposed source IDs outside citation markers.")
-        if normalized_noncanonical:
-            warnings.append(
-                "The model emitted noncanonical citation syntax; it was normalized "
-                "before producing output annotations."
-            )
-        unsupported = [
-            citation.id
-            for citation in citations
-            if citation.verification_status == "unsupported"
-        ]
-        if unsupported:
-            warnings.append(
-                "Some cited claims contain values that conflict with their cited evidence."
-            )
+            warnings.append("Evidence was retrieved, but no valid citation marker was emitted.")
+        if decoder.invalid_source_ids:
+            warnings.append("One or more citation markers referenced unknown source IDs.")
+        if decoder.malformed_markers:
+            warnings.append("Malformed citation syntax was suppressed before display.")
+        if decoder.raw_source_mentions:
+            warnings.append("Raw source reference IDs were suppressed before display.")
+        if decoder.unsafe_source_ids:
+            warnings.append("One or more cited sources had no safe HTTP(S) URL annotation.")
+
+        annotation_valid = not (
+            decoder.invalid_source_ids
+            or decoder.malformed_markers
+            or decoder.raw_source_mentions
+            or decoder.unsafe_source_ids
+        )
+        evidence_status = (
+            "not_applicable"
+            if not sources
+            else "cited"
+            if citations
+            else "warning"
+        )
         validation = CitationValidation(
-            valid=(
-                not invalid_source_ids
-                and not raw_source_mentions
-                and not unsupported
-                and (bool(citations) or not sources)
-                and (not sources or not uncited_claims)
-            ),
-            cited_source_ids=list(dict.fromkeys(cited_source_ids)),
-            invalid_source_ids=list(dict.fromkeys(invalid_source_ids)),
+            annotation_valid=annotation_valid,
+            evidence_status=evidence_status,
+            cited_source_ids=decoder.cited_source_ids,
+            invalid_source_ids=decoder.invalid_source_ids,
             cited_evidence_ids=list(dict.fromkeys(cited_evidence_ids)),
-            uncited_factual_claims=uncited_claims,
+            malformed_markers=decoder.malformed_markers,
+            raw_source_mentions=decoder.raw_source_mentions,
             warnings=warnings,
         )
         return CompiledCitations(
-            output_text=OutputText(text=rendered, annotations=annotations),
+            output_text=OutputText(text=decoder.text, annotations=decoder.annotations),
             citations=citations,
             validation=validation,
         )
-
-    @staticmethod
-    def _trim_output(
-        text: str,
-        annotations: list[UrlCitationAnnotation],
-        citations: list[Citation],
-    ) -> tuple[str, list[UrlCitationAnnotation], list[Citation]]:
-        leading = len(text) - len(text.lstrip())
-        trimmed = text.strip()
-        limit = len(trimmed)
-        for annotation in annotations:
-            annotation.start_index = max(0, min(limit, annotation.start_index - leading))
-            annotation.end_index = max(
-                annotation.start_index,
-                min(limit, annotation.end_index - leading),
-            )
-        for citation in citations:
-            citation.start_index = max(0, min(limit, citation.start_index - leading))
-            citation.end_index = max(
-                citation.start_index,
-                min(limit, citation.end_index - leading),
-            )
-        return trimmed, annotations, citations
-
-    @staticmethod
-    def _preceding_claim(prefix: str) -> tuple[str, int, int]:
-        end = len(prefix.rstrip())
-        if end == 0:
-            return "", 0, 0
-        boundary = max(
-            prefix.rfind("\n", 0, end),
-            prefix.rfind("。", 0, max(0, end - 1)),
-            prefix.rfind("！", 0, max(0, end - 1)),
-            prefix.rfind("？", 0, max(0, end - 1)),
-            prefix.rfind(". ", 0, max(0, end - 1)),
-            prefix.rfind("! ", 0, max(0, end - 1)),
-            prefix.rfind("? ", 0, max(0, end - 1)),
-        )
-        start = boundary + 1
-        while start < end and prefix[start].isspace():
-            start += 1
-        markdown_prefix = re.match(r"[#>*\-\d.\s]+", prefix[start:end])
-        if markdown_prefix:
-            start += markdown_prefix.end()
-        claim = re.sub(r"\s+", " ", prefix[start:end]).strip()[-500:]
-        return claim, start, end
-
-    def _citation(
-        self,
-        *,
-        citation_id: str,
-        display_index: int,
-        claim: str,
-        items: list[Evidence],
-        source_ids: list[str],
-        start_index: int,
-        end_index: int,
-    ) -> Citation:
-        primary = items[0]
-        status = self._support_status(claim, items)
-        if len(items) == 1:
-            summary = primary.summary
-            source_title = primary.title
-            source_type = primary.source_type
-            locator_label = primary.locator.label
-        else:
-            summary = " ".join(item.summary for item in items[:2])
-            source_title = f"{len(items)} sources"
-            source_type = "multiple"
-            locator_label = None
-        return Citation(
-            id=citation_id,
-            display_index=display_index,
-            claim=claim,
-            evidence_ids=[item.id for item in items],
-            support_summary=summary[:700],
-            verification_status=status,
-            source_title=source_title,
-            source_type=source_type,
-            locator_label=locator_label,
-            open_url=primary.uri,
-            source_ids=source_ids,
-            start_index=start_index,
-            end_index=end_index,
-        )
-
-    @staticmethod
-    def _support_status(claim: str, items: list[Evidence]) -> str:
-        evidence_text = " ".join(
-            (
-                f"{item.title} {item.excerpt} {item.published_at or ''} "
-                f"{item.uri or ''} "
-                f"{json.dumps(item.metadata, ensure_ascii=False, default=str)}"
-            )
-            for item in items
-        ).lower()
-        claim_text = claim.lower()
-        claim_numbers = CitationCompiler._numeric_values(claim_text)
-        evidence_numbers = CitationCompiler._numeric_values(evidence_text)
-        if claim_numbers and not claim_numbers.issubset(evidence_numbers):
-            return "unsupported"
-        terms = {
-            token
-            for token in re.findall(r"[a-z][a-z0-9_-]{2,}", claim_text)
-            if token not in {"the", "and", "with", "from", "that", "this", "were", "was"}
-        }
-        overlap = sum(1 for term in terms if term in evidence_text)
-        if claim_numbers or overlap >= min(2, max(1, len(terms))):
-            return "verified"
-        return "partial"
-
-    @staticmethod
-    def _numeric_values(text: str) -> set[float]:
-        normalized = re.sub(r"(?<=\d)\s+(?=\d{3}(?:\D|$))", "", text.lower())
-        values: set[float] = set()
-        word_numbers = {
-            "one": 1,
-            "two": 2,
-            "three": 3,
-            "four": 4,
-            "five": 5,
-            "six": 6,
-            "seven": 7,
-            "eight": 8,
-            "nine": 9,
-            "ten": 10,
-        }
-        for word, value in word_numbers.items():
-            if re.search(rf"\b{word}\b", normalized):
-                values.add(float(value))
-        pattern = re.compile(
-            r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)\s*"
-            r"(%|％|万|亿|thousand|million|billion)?"
-        )
-        multipliers = {
-            "万": 10_000,
-            "亿": 100_000_000,
-            "thousand": 1_000,
-            "million": 1_000_000,
-            "billion": 1_000_000_000,
-        }
-        for match in pattern.finditer(normalized):
-            raw, unit = match.groups()
-            try:
-                value = float(raw.replace(",", "")) * multipliers.get(unit or "", 1)
-            except ValueError:
-                continue
-            values.add(round(value, 8))
-        return values
-
-    @staticmethod
-    def _find_uncited_factual_claims(answer: str) -> list[str]:
-        claims: list[str] = []
-        previous_line_cited = False
-        for line in answer.splitlines() or [answer]:
-            stripped = line.strip()
-            if not stripped:
-                previous_line_cited = False
-                continue
-            if stripped.startswith("#"):
-                previous_line_cited = False
-                continue
-            if CITATION_PATTERN.search(line):
-                previous_line_cited = True
-                continue
-            if previous_line_cited and stripped.startswith(("-", "*", "|")):
-                previous_line_cited = False
-                continue
-            previous_line_cited = False
-            for sentence in re.split(
-                r"(?<=[。！？!?])\s*|(?<=[.])\s+(?=[A-Z0-9])", line
-            ):
-                sentence = sentence.strip()
-                if sentence and CitationCompiler._numeric_values(sentence):
-                    claims.append(re.sub(r"\s+", " ", sentence)[:500])
-        return claims[:10]

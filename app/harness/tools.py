@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextvars import ContextVar
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -14,6 +15,10 @@ from app.models import ToolExecutionResult, ToolInfo
 
 InputT = TypeVar("InputT", bound=BaseModel)
 ToolHandler = Callable[[BaseModel], Awaitable[ToolExecutionResult]]
+
+# Identity and authorization context is backend-controlled rather than exposed
+# as an LLM tool argument. ContextVars also isolate concurrent tool calls.
+current_tool_context: ContextVar[dict[str, Any]] = ContextVar("current_tool_context", default={})
 
 
 @dataclass(slots=True)
@@ -82,11 +87,21 @@ class ToolRegistry:
         return "\n".join(lines)
 
     @staticmethod
-    def call_fingerprint(name: str, arguments: dict[str, Any]) -> str:
-        normalized = json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    def call_fingerprint(
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> str:
+        normalized = json.dumps(
+            {"arguments": arguments, "context": context or {}},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         return f"{name}:{normalized}"
 
-    async def execute(self, name: str, arguments: dict[str, Any]) -> ToolExecutionResult:
+    async def execute(self, name: str, arguments: dict[str, Any], *, context: dict[str, Any] | None = None) -> ToolExecutionResult:
         spec = self._tools.get(name)
         if spec is None:
             return ToolExecutionResult(
@@ -100,7 +115,7 @@ class ToolRegistry:
                 content=f"Invalid arguments for {name}: {exc}",
                 is_error=True,
             )
-        fingerprint = self.call_fingerprint(name, arguments)
+        fingerprint = self.call_fingerprint(name, arguments, context=context)
         cached = self._cache.get(fingerprint)
         if cached is not None and cached[0] > time.monotonic():
             result = cached[1].model_copy(deep=True)
@@ -110,9 +125,13 @@ class ToolRegistry:
         for attempt in range(1, max(1, spec.max_attempts) + 1):
             try:
                 async with self._semaphore:
-                    result = await asyncio.wait_for(
-                        spec.handler(validated), timeout=self.timeout_seconds
-                    )
+                    token = current_tool_context.set(dict(context or {}))
+                    try:
+                        result = await asyncio.wait_for(
+                            spec.handler(validated), timeout=self.timeout_seconds
+                        )
+                    finally:
+                        current_tool_context.reset(token)
                 result.metadata = {**result.metadata, "attempts": attempt}
                 if spec.cache_ttl_seconds > 0 and not result.is_error:
                     self._cache[fingerprint] = (

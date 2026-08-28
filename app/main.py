@@ -405,9 +405,13 @@ def create_app(
         store=store,
         context=ContextCompiler(skills),
         citation_compiler=CitationCompiler(),
-        max_turns=settings.max_agent_turns,
+        max_loop_count=settings.max_agent_turns,
         max_tool_calls=settings.max_tool_calls,
         max_retrieval_rounds=settings.max_retrieval_rounds,
+        history_turns=settings.history_turns,
+        history_compression_enabled=settings.history_compression_enabled,
+        history_compression_threshold=settings.history_compression_threshold,
+        context_window_tokens=settings.context_window_tokens,
     )
     broker = EventBroker()
     runs = RunManager(harness=harness, store=store, broker=broker)
@@ -511,6 +515,9 @@ def create_app(
                 thinking_mode=request.thinking_mode,
                 knowledge_base_ids=request.knowledge_base_ids,
                 run_id=request.run_id,
+                history_turns=request.history_turns,
+                history_compression_enabled=request.history_compression_enabled,
+                history_compression_threshold=request.history_compression_threshold,
             )
         except SessionOwnershipError:
             raise

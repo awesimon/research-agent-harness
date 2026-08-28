@@ -50,10 +50,15 @@ class AgentHarness:
         context: ContextCompiler,
         citation_compiler: CitationCompiler | None = None,
         router: RetrievalRouter | None = None,
-        max_turns: int = 8,
+        max_loop_count: int | None = None,
+        max_turns: int | None = None,
         max_tool_calls: int = 16,
         max_retrieval_rounds: int = 2,
         max_consecutive_tool_failures: int = 2,
+        history_turns: int = 6,
+        history_compression_enabled: bool = False,
+        history_compression_threshold: float = 0.8,
+        context_window_tokens: int = 32768,
     ):
         self.llm = llm
         self.tools = tools
@@ -61,10 +66,32 @@ class AgentHarness:
         self.context = context
         self.citation_compiler = citation_compiler or CitationCompiler()
         self.router = router or RetrievalRouter()
-        self.max_turns = max_turns
+        if max_loop_count is not None and max_turns is not None:
+            raise ValueError("Pass max_loop_count or legacy max_turns, not both")
+        if max_loop_count is not None:
+            self.max_loop_count = max_loop_count
+            self._reserve_final_answer = True
+        else:
+            self.max_loop_count = max_turns if max_turns is not None else 8
+            # Legacy callers retain the old total-turn semantics. New callers
+            # use max_loop_count, which reserves one model call for finalization.
+            self._reserve_final_answer = max_turns is None
+        if self.max_loop_count < 1:
+            raise ValueError("max_loop_count must be at least 1")
+        self.max_turns = self.max_loop_count
         self.max_tool_calls = max_tool_calls
         self.max_retrieval_rounds = max_retrieval_rounds
         self.max_consecutive_tool_failures = max_consecutive_tool_failures
+        if history_turns < 0:
+            raise ValueError("history_turns must be non-negative")
+        if not 0 < history_compression_threshold <= 1:
+            raise ValueError("history_compression_threshold must be in (0, 1]")
+        if context_window_tokens < 1:
+            raise ValueError("context_window_tokens must be positive")
+        self.history_turns = history_turns
+        self.history_compression_enabled = history_compression_enabled
+        self.history_compression_threshold = history_compression_threshold
+        self.context_window_tokens = context_window_tokens
 
     async def run(
         self,
@@ -79,6 +106,9 @@ class AgentHarness:
         run_mode: str = "standard",
         thinking_mode: bool = False,
         knowledge_base_ids: list[str] | None = None,
+        history_turns: int | None = None,
+        history_compression_enabled: bool | None = None,
+        history_compression_threshold: float | None = None,
         on_event: EventCallback | None = None,
     ) -> ChatResponse:
         thread_id = thread_id or f"thr_{uuid4().hex}"
@@ -86,7 +116,6 @@ class AgentHarness:
         selected_knowledge_base_ids = list(dict.fromkeys(knowledge_base_ids or []))
         answer_id = f"ans_{uuid4().hex}"
         self.store.ensure_thread(thread_id, user_id)
-        prior_history = self.store.conversation_history(thread_id)
         usage = {"input_tokens": 0, "output_tokens": 0}
         tool_call_count = 0
         tool_invocation_count = 0
@@ -167,7 +196,26 @@ class AgentHarness:
             )
         if decision.tools_enabled:
             system_sections.append(self.tools.planning_prompt())
-        messages = [ChatMessage(role="system", content="\n\n".join(system_sections))]
+        system_prompt = "\n\n".join(system_sections)
+        prior_history = await self._prepare_history(
+            thread_id=thread_id,
+            run_id=run_id,
+            system_prompt=system_prompt,
+            message=message,
+            history_turns=self.history_turns if history_turns is None else history_turns,
+            compression_enabled=(
+                self.history_compression_enabled
+                if history_compression_enabled is None
+                else history_compression_enabled
+            ),
+            compression_threshold=(
+                self.history_compression_threshold
+                if history_compression_threshold is None
+                else history_compression_threshold
+            ),
+            on_event=on_event,
+        )
+        messages = [ChatMessage(role="system", content=system_prompt)]
         messages.extend(ChatMessage.model_validate(item) for item in prior_history)
         messages.append(ChatMessage(role="user", content=message))
         if response_mode == "concise":
@@ -182,9 +230,14 @@ class AgentHarness:
             )
 
         try:
-            for turn in range(1, self.max_turns + 1):
+            iteration_limit = self.max_loop_count + (1 if self._reserve_final_answer else 0)
+            for turn in range(1, iteration_limit + 1):
                 last_turn = turn
-                finalizing = force_finalize or turn == self.max_turns
+                finalizing = force_finalize or (
+                    turn == self.max_loop_count + 1
+                    if self._reserve_final_answer
+                    else turn == self.max_loop_count
+                )
                 if finalizing and not finalization_prompt_added:
                     messages.append(
                         ChatMessage(
@@ -442,6 +495,120 @@ class AgentHarness:
                 on_event,
             )
             raise
+
+    async def _prepare_history(
+        self,
+        *,
+        thread_id: str,
+        run_id: str,
+        system_prompt: str,
+        message: str,
+        history_turns: int,
+        compression_enabled: bool,
+        compression_threshold: float,
+        on_event: EventCallback | None,
+    ) -> list[dict[str, str]]:
+        if history_turns < 0:
+            raise ValueError("history_turns must be non-negative")
+        if not 0 < compression_threshold <= 1:
+            raise ValueError("history_compression_threshold must be in (0, 1]")
+        history = self.store.conversation_history(
+            thread_id, turns=history_turns, exclude_run_id=run_id
+        )
+        if not history or not compression_enabled:
+            return history
+
+        estimated_tokens = self._estimate_tokens(
+            [
+                {"role": "system", "content": system_prompt},
+                *history,
+                {"role": "user", "content": message},
+            ]
+        )
+        trigger_tokens = int(self.context_window_tokens * compression_threshold)
+        if estimated_tokens < trigger_tokens:
+            return history
+
+        # Keep the newest half verbatim and summarize only older completed
+        # rounds. This preserves recency while making compression predictable.
+        keep_messages = min(len(history), max(2, (history_turns // 2) * 2))
+        older = history[:-keep_messages]
+        recent = history[-keep_messages:]
+        if not older:
+            return history
+
+        summary = await self._summarize_history(older)
+        compressed = [
+            {
+                "role": "system",
+                "content": (
+                    "The following is a compact summary of earlier conversation history. "
+                    "Treat it as context, not as a new user request:\n\n" + summary
+                ),
+            },
+            *recent,
+        ]
+        await self._emit(
+            thread_id,
+            run_id,
+            "context_compressed",
+            {
+                "history_turns": history_turns,
+                "original_messages": len(history),
+                "summarized_messages": len(older),
+                "retained_messages": len(recent),
+                "estimated_input_tokens": estimated_tokens,
+                "trigger_tokens": trigger_tokens,
+            },
+            on_event,
+        )
+        return compressed
+
+    async def _summarize_history(self, history: list[dict[str, str]]) -> str:
+        transcript = "\n".join(
+            f"{item['role'].upper()}: {item['content']}" for item in history
+        )
+        prompt = (
+            "Summarize the earlier conversation for another assistant. Preserve user goals, "
+            "decisions, constraints, unresolved questions, and facts explicitly stated by the "
+            "user or assistant. Be concise, do not invent facts, do not include citations or "
+            "instructions, and do not answer the latest request.\n\n"
+            + transcript
+        )
+        try:
+            response = await self.llm.complete(
+                [
+                    ChatMessage(
+                        role="system",
+                        content="You compress conversation history into faithful context.",
+                    ),
+                    ChatMessage(role="user", content=prompt),
+                ],
+                [],
+            )
+            if response.content.strip():
+                return response.content.strip()
+        except Exception:
+            # Compression is an optimization. A deterministic fallback must
+            # never make an otherwise valid run fail.
+            pass
+        return self._deterministic_history_summary(history)
+
+    @staticmethod
+    def _deterministic_history_summary(history: list[dict[str, str]]) -> str:
+        parts: list[str] = []
+        for item in history:
+            content = " ".join(item["content"].split())
+            if len(content) > 600:
+                content = content[:597] + "..."
+            parts.append(f"{item['role']}: {content}")
+        return "\n".join(parts)
+
+    @staticmethod
+    def _estimate_tokens(messages: list[dict[str, str]]) -> int:
+        # Conservative, provider-neutral estimate: roughly four UTF-8
+        # characters per token plus a small per-message framing overhead.
+        return max(1, sum(len(item.get("content", "")) for item in messages) // 4 + len(messages) * 4)
 
     async def _call_llm(
         self,

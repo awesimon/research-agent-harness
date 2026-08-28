@@ -151,6 +151,9 @@ class RunManager:
                     run_mode=request.run_mode,
                     thinking_mode=request.thinking_mode,
                     knowledge_base_ids=request.knowledge_base_ids,
+                    history_turns=request.history_turns,
+                    history_compression_enabled=request.history_compression_enabled,
+                    history_compression_threshold=request.history_compression_threshold,
                     on_event=self.broker.publish,
                 )
                 self.store.update_run(

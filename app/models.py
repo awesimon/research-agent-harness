@@ -142,6 +142,7 @@ EventType = Literal[
     "run_completed",
     "run_cancelled",
     "run_failed",
+    "context_compressed",
 ]
 
 
@@ -169,6 +170,10 @@ class ChatRequest(BaseModel):
     thinking_mode: bool = False
     knowledge_base_ids: list[str] = Field(default_factory=list, max_length=50)
     run_id: str | None = Field(default=None, min_length=1, max_length=200)
+    # Optional per-run overrides; omitted values use the AgentHarness defaults.
+    history_turns: int | None = Field(default=None, ge=0, le=100)
+    history_compression_enabled: bool | None = None
+    history_compression_threshold: float | None = Field(default=None, gt=0, le=1)
 
     @model_validator(mode="after")
     def normalize_session_id(self) -> "ChatRequest":

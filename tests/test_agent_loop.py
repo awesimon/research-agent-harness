@@ -10,11 +10,13 @@ from app.harness.loop import AgentHarness
 from app.harness.skills import SkillManager
 from app.harness.tools import ToolRegistry, ToolSpec
 from app.models import (
+    ChatMessage,
     Evidence,
     LLMResponse,
     SourceLocator,
     ToolCall,
     ToolExecutionResult,
+    HarnessEvent,
 )
 
 
@@ -670,4 +672,129 @@ def test_streamed_annotation_event_precedes_completion_and_matches_final_output(
         assert "[]" not in visible
         assert CITATION_START not in visible
 
+    store.close()
+
+
+class LoopLimitLLM:
+    def __init__(self):
+        self.calls = 0
+        self.tool_catalogs: list[set[str]] = []
+
+    async def complete(self, messages, tools):
+        self.calls += 1
+        self.tool_catalogs.append({tool.name for tool in tools})
+        if self.calls == 1:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="limited_tool",
+                        name="demo_search",
+                        arguments={"query": "loop limit"},
+                    )
+                ]
+            )
+        return LLMResponse(content="Final answer from the evidence already collected.")
+
+
+def test_max_loop_count_reserves_a_final_answer_call(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "loop-limit.db")
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            name="demo_search",
+            description="Search demo evidence",
+            input_model=SearchInput,
+            handler=demo_search,
+            kind="retrieval",
+        )
+    )
+    llm = LoopLimitLLM()
+    harness = AgentHarness(
+        llm=llm,
+        tools=tools,
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+        max_loop_count=1,
+    )
+
+    result = asyncio.run(
+        harness.run("Research the topic.", thread_id="loop-limit", run_mode="research")
+    )
+
+    assert llm.calls == 2
+    assert llm.tool_catalogs == [{"demo_search"}, set()]
+    assert result.turns == 2
+    assert result.content[0].text == "Final answer from the evidence already collected."
+    store.close()
+
+
+class CompressionLLM:
+    def __init__(self):
+        self.calls = 0
+        self.messages: list[list[ChatMessage]] = []
+
+    async def complete(self, messages, tools):
+        self.calls += 1
+        self.messages.append(messages)
+        if not tools and messages[0].role == "system" and "compress" in messages[0].content:
+            return LLMResponse(content="Earlier user goal: compare the two approaches.")
+        return LLMResponse(content="Answer using the retained context.")
+
+
+def test_history_turns_and_optional_compression_are_applied(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "history.db")
+    thread_id = "history-thread"
+    store.ensure_thread(thread_id, "anonymous")
+    for index in range(3):
+        store.append_event(
+            HarnessEvent(
+                thread_id=thread_id,
+                run_id=f"prior-{index}",
+                type="user_message",
+                payload={"message": f"old question {index}"},
+            )
+        )
+        store.append_event(
+            HarnessEvent(
+                thread_id=thread_id,
+                run_id=f"prior-{index}",
+                type="answer_completed",
+                payload={
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": f"old answer {index}",
+                            "annotations": [],
+                        }
+                    ]
+                },
+            )
+        )
+
+    llm = CompressionLLM()
+    harness = AgentHarness(
+        llm=llm,
+        tools=ToolRegistry(),
+        store=store,
+        context=ContextCompiler(SkillManager(tmp_path / "skills")),
+        history_turns=3,
+        history_compression_enabled=True,
+        history_compression_threshold=0.01,
+        context_window_tokens=1000,
+    )
+
+    asyncio.run(harness.run("new question", thread_id=thread_id, require_sources=False))
+
+    # One model call compresses the older rounds and one answers the request.
+    assert llm.calls == 2
+    answer_messages = llm.messages[-1]
+    contents = [message.content for message in answer_messages]
+    assert any("compact summary" in content for content in contents)
+    assert "old question 0" not in "\n".join(contents)
+    assert "old question 2" in "\n".join(contents)
+    compressed_events = [
+        event for event in store.list_events(thread_id) if event["type"] == "context_compressed"
+    ]
+    assert len(compressed_events) == 1
+    assert compressed_events[0]["payload"]["summarized_messages"] == 4
     store.close()

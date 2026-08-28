@@ -66,6 +66,10 @@ class Settings:
     ncbi_email: str
     ncbi_api_key: str | None
     arxiv_contact_email: str
+    history_turns: int = 6
+    history_compression_enabled: bool = False
+    history_compression_threshold: float = 0.8
+    context_window_tokens: int = 32768
     knowledge_storage_path: Path = PROJECT_ROOT / "data" / "knowledge"
     knowledge_max_file_size: int = 25 * 1024 * 1024
     embedding_model: str = "local-hash-256"
@@ -110,7 +114,11 @@ class Settings:
             llm_api_style=api_style,
             llm_auth_mode=auth_mode,
             llm_timeout_seconds=_float_env("LLM_TIMEOUT_SECONDS", 180.0),
-            max_agent_turns=_int_env("MAX_AGENT_TURNS", 8),
+            max_agent_turns=_int_env("MAX_AGENT_LOOP_COUNT", _int_env("MAX_AGENT_TURNS", 8)),
+            history_turns=_int_env("HISTORY_TURNS", 6),
+            history_compression_enabled=_bool_env("HISTORY_COMPRESSION_ENABLED", False),
+            history_compression_threshold=_float_env("HISTORY_COMPRESSION_THRESHOLD", 0.8),
+            context_window_tokens=_int_env("CONTEXT_WINDOW_TOKENS", 32768),
             max_tool_calls=_int_env("MAX_TOOL_CALLS", 16),
             max_retrieval_rounds=_int_env("MAX_RETRIEVAL_ROUNDS", 2),
             max_parallel_tools=_int_env("MAX_PARALLEL_TOOLS", 4),

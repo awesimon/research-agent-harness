@@ -49,6 +49,46 @@ the records that support them.
 - chunking plus configurable OpenAI-compatible embeddings (or an explicitly named deterministic local fallback);
 - AG-UI-compatible chat streaming with durable replayable run events and frontend adaptation.
 
+### Agent loop and conversation history
+
+The harness separates the **tool/reasoning loop budget** from the final answer step:
+
+- `AgentHarness(max_loop_count=N)` limits the number of tool/reasoning loops.
+- When the limit is reached, the harness reserves one additional model call with
+  tools disabled so the model can produce the best final answer from the evidence
+  already collected. It does not fail the run just because the loop budget was
+  reached.
+- `max_turns` remains available as a legacy constructor argument. It preserves
+  the old total-turn behavior for existing integrations; new integrations should
+  use `max_loop_count`.
+
+Conversation history is configurable at harness construction time and can be
+overridden per request:
+
+- `history_turns` controls how many completed user/assistant rounds are loaded;
+  one round means one user message plus one assistant answer.
+- `history_compression_enabled` defaults to `false`.
+- When compression is enabled, the harness estimates context usage and triggers
+  compression when it reaches `history_compression_threshold` of
+  `context_window_tokens`. The default threshold is `0.8` (80%).
+- Older history is summarized while the most recent history is retained verbatim.
+  A failed compression call falls back to a deterministic summary and does not
+  fail the run. The durable event log records a `context_compressed` event.
+
+The corresponding environment variables are:
+
+```dotenv
+MAX_AGENT_LOOP_COUNT=8
+HISTORY_TURNS=6
+HISTORY_COMPRESSION_ENABLED=false
+HISTORY_COMPRESSION_THRESHOLD=0.8
+CONTEXT_WINDOW_TOKENS=32768
+```
+
+`MAX_AGENT_TURNS` is still accepted as a compatibility fallback when
+`MAX_AGENT_LOOP_COUNT` is not set. `CONTEXT_WINDOW_TOKENS` is a provider-neutral
+estimate; set it to the actual model context window used in production.
+
 ## Knowledge base API
 
 Knowledge bases and files are scoped by the temporary `user_id` contract. The current

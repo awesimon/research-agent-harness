@@ -1171,15 +1171,36 @@ class SQLiteStore:
             "validation": CitationValidation.model_validate_json(row["validation_json"]),
         }
 
-    def conversation_history(self, thread_id: str, limit: int = 12) -> list[dict[str, str]]:
+    def conversation_history(
+        self,
+        thread_id: str,
+        limit: int | None = None,
+        *,
+        turns: int | None = None,
+        exclude_run_id: str | None = None,
+    ) -> list[dict[str, str]]:
+        """Return completed history as user/assistant messages.
+
+        New callers should use ``turns`` (one user/assistant round). The
+        positional ``limit`` argument remains a message-count compatibility
+        API for existing integrations.
+        """
+        if turns is not None:
+            row_limit = max(0, turns) * 2
+        else:
+            row_limit = max(0, 12 if limit is None else limit)
+        if row_limit == 0:
+            return []
         with self._lock:
             rows = self._connection.execute(
                 """
                 SELECT type, payload_json FROM events
-                WHERE thread_id=? AND type IN ('user_message', 'answer_completed')
+                WHERE thread_id=?
+                  AND type IN ('user_message', 'answer_completed')
+                  AND (? IS NULL OR run_id != ?)
                 ORDER BY sequence DESC LIMIT ?
                 """,
-                (thread_id, limit),
+                (thread_id, exclude_run_id, exclude_run_id, row_limit),
             ).fetchall()
         history: list[dict[str, str]] = []
         for row in reversed(rows):

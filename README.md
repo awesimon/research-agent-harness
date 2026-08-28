@@ -316,42 +316,101 @@ The default `PublicEvidenceAuthorizer` only permits evidence whose `acl_ref` is 
 
 ## Adding a tool
 
-Define a Pydantic input contract and an async handler returning `ToolExecutionResult`:
+The harness uses a provider-neutral tool contract. A tool has a name, description,
+a Pydantic input model, and an async `invoke(request, context)` operation. The
+same `ToolInfo` is passed to the LLM adapter; the OpenAI adapter maps the schema
+to `function.parameters`, while the Anthropic adapter maps it to `input_schema`.
+No provider-specific wire object is required in a tool implementation.
+
+For a stateless function tool, use the decorator:
 
 ```python
 class SearchInput(BaseModel):
     query: str
 
-async def search(input: BaseModel) -> ToolExecutionResult:
-    request = SearchInput.model_validate(input)
-    return ToolExecutionResult(content=f"Searched for {request.query}")
-
-registry.register(ToolSpec(
+@tool(
     name="search",
     description="Search an internal source.",
     input_model=SearchInput,
-    handler=search,
-))
+)
+async def search(request: BaseModel, context: ToolContext) -> ToolExecutionResult:
+    parsed = SearchInput.model_validate(request)
+    tenant = context.get("tenant")
+    return ToolExecutionResult(content=f"Searched for {parsed.query} in {tenant}")
+
+registry.register(search)
 ```
 
-For a retrieval tool, normalize each source record into an `Evidence` object. The harness turns those records into official citable blocks centrally; connector-authored prose is not a citation protocol, and the `Evidence` object remains the authoritative audit record.
+For a stateful or dependency-backed tool, derive from `BaseTool` and inject
+clients/configuration through the constructor:
+
+```python
+class SearchTool(BaseTool[SearchInput]):
+    definition = ToolDefinition(
+        name="search",
+        description="Search an internal source.",
+        input_model=SearchInput,
+    )
+
+    def __init__(self, client):
+        self.client = client
+
+    async def invoke(self, request: SearchInput, context: ToolContext) -> ToolExecutionResult:
+        records = await self.client.search(request.query)
+        return ToolExecutionResult(content=str(records))
+
+registry.register(SearchTool(client))
+```
+
+`ToolSpec` remains as a compatibility adapter for older one-argument handlers;
+new code should use `@tool` or `BaseTool`. `ToolContext` is backend-owned and is
+never included in the JSON schema sent to a model. This harness exposes OpenAI
+and Anthropic-compatible API adapters, but **MCP is not supported in this
+release**.
+
+For a retrieval tool, normalize each source record into an `Evidence` object.
+The harness turns those records into official citable blocks centrally;
+connector-authored prose is not a citation protocol, and the `Evidence` object
+remains the authoritative audit record.
 
 ## Adding a skill
 
-Create `skills/<name>/SKILL.md`:
+Create a standard Agent Skills package at `skills/<name>/SKILL.md`:
 
 ```markdown
 ---
 name: my-workflow
 description: When and why the agent should use this workflow.
-allowed-tools: search
+allowed-tools: search fetch
 ---
 # Workflow
 
 Detailed instructions loaded only when the agent calls `load_skill`.
 ```
 
-Only skill metadata is placed in the initial system context. Full instructions are progressively disclosed through the `load_skill` tool. Standard optional `scripts/`, `references/`, and `assets/` directories may live beside `SKILL.md`. Scripts discovered under `scripts/` are listed by `load_skill` and can be executed with `run_skill_script`; paths are constrained to that directory, invoked without a shell, time-limited, and output-limited. Python, sh/bash, Node.js, and executable shebang scripts are supported. Skill packages are trusted code: this harness does not provide an OS/container sandbox or block script network access.
+The frontmatter requires `name` and `description`; `license`, `compatibility`,
+`metadata`, and the standard space-separated `allowed-tools` field are also
+accepted. The skill directory name must match the lowercase hyphenated `name`.
+Only `name` and `description` are placed in the initial system context. Full
+`SKILL.md` (frontmatter included) is progressively disclosed through
+`load_skill`. `read_skill_resource` reads a requested relative file on demand
+from the skill package, including `references/`, `assets/`, and `scripts/`.
+
+Scripts are executed only through the configured sandbox. The default Docker/
+OCI backend disables network access, mounts the skill root read-only, drops
+Linux capabilities, enables `no-new-privileges`, applies CPU/memory/PID/tmpfs
+limits, bounds output, and enforces a timeout. If Docker is unavailable, the
+harness fails closed and never runs the script on the host. Python, sh/bash,
+Node.js, and executable shebang scripts are supported. `unsafe-local` is an
+explicit development/test backend with no OS isolation and must not be used in
+production.
+
+Build the default sandbox image with:
+
+```bash
+docker build -f Dockerfile.skill-sandbox \
+  -t agentic-rag-skill-sandbox:latest .
+```
 
 ## Citation guarantees and limits
 

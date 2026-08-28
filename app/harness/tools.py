@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import re
 import time
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, ClassVar, Generic, Protocol, TypeVar, runtime_checkable
 
 from pydantic import BaseModel, ValidationError
 
@@ -15,23 +18,55 @@ from app.models import ToolExecutionResult, ToolInfo
 
 InputT = TypeVar("InputT", bound=BaseModel)
 ToolHandler = Callable[[BaseModel], Awaitable[ToolExecutionResult]]
+ContextualToolHandler = Callable[
+    [BaseModel, "ToolContext"], Awaitable[ToolExecutionResult]
+]
+_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-# Identity and authorization context is backend-controlled rather than exposed
-# as an LLM tool argument. ContextVars also isolate concurrent tool calls.
-current_tool_context: ContextVar[dict[str, Any]] = ContextVar("current_tool_context", default={})
+
+@dataclass(frozen=True, slots=True)
+class ToolContext:
+    """Backend-owned execution context that is never exposed in the tool schema."""
+
+    values: Mapping[str, Any]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.values.get(key, default)
 
 
-@dataclass(slots=True)
-class ToolSpec:
+@dataclass(frozen=True, slots=True)
+class ToolDefinition:
+    """Provider-neutral contract for every tool registered in the harness.
+
+    Provider adapters convert this definition to OpenAI function tools,
+    Anthropic tools, or another wire format. Tool implementations never need to
+    depend on a provider-specific request schema.
+    """
+
     name: str
     description: str
     input_model: type[BaseModel]
-    handler: ToolHandler
     kind: str = "capability"
     best_for: str = "Use when its description directly matches the task."
     parallel_safe: bool = True
     max_attempts: int = 1
     cache_ttl_seconds: float = 0
+
+    def __post_init__(self) -> None:
+        if not _TOOL_NAME_RE.fullmatch(self.name):
+            raise ValueError(
+                "Tool name must be 1-64 letters, numbers, underscores, or hyphens."
+            )
+        if not self.description.strip():
+            raise ValueError("Tool description must not be empty.")
+        if not inspect.isclass(self.input_model) or not issubclass(
+            self.input_model, BaseModel
+        ):
+            raise TypeError("Tool input_model must be a Pydantic BaseModel class.")
+        if self.max_attempts < 1:
+            raise ValueError("Tool max_attempts must be at least 1.")
+        if self.cache_ttl_seconds < 0:
+            raise ValueError("Tool cache_ttl_seconds must not be negative.")
 
     def info(self) -> ToolInfo:
         schema = self.input_model.model_json_schema()
@@ -43,27 +78,166 @@ class ToolSpec:
         )
 
 
+@runtime_checkable
+class Tool(Protocol):
+    """Uniform runtime interface implemented by static and instantiated tools."""
+
+    definition: ToolDefinition
+
+    async def invoke(
+        self, request: BaseModel, context: ToolContext
+    ) -> ToolExecutionResult: ...
+
+
+class BaseTool(Generic[InputT], ABC):
+    """Base class for tools that need constructor-injected clients or config."""
+
+    definition: ClassVar[ToolDefinition]
+
+    @property
+    def name(self) -> str:
+        return self.definition.name
+
+    @property
+    def description(self) -> str:
+        return self.definition.description
+
+    @abstractmethod
+    async def invoke(
+        self, request: InputT, context: ToolContext
+    ) -> ToolExecutionResult:
+        raise NotImplementedError
+
+    async def __call__(self, request: BaseModel) -> ToolExecutionResult:
+        """Compatibility shim for code that called tool instances directly."""
+
+        return await self.invoke(request, ToolContext(current_tool_context.get()))
+
+
+@dataclass(slots=True)
+class FunctionTool:
+    """Tool implementation backed by a static async function."""
+
+    definition: ToolDefinition
+    handler: ContextualToolHandler
+
+    async def invoke(
+        self, request: BaseModel, context: ToolContext
+    ) -> ToolExecutionResult:
+        return await self.handler(request, context)
+
+    async def __call__(self, request: BaseModel) -> ToolExecutionResult:
+        return await self.invoke(request, ToolContext(current_tool_context.get()))
+
+
+def tool(
+    *,
+    name: str,
+    description: str,
+    input_model: type[InputT],
+    kind: str = "capability",
+    best_for: str = "Use when its description directly matches the task.",
+    parallel_safe: bool = True,
+    max_attempts: int = 1,
+    cache_ttl_seconds: float = 0,
+) -> Callable[[ContextualToolHandler], FunctionTool]:
+    """Declare a static function as a provider-neutral harness tool."""
+
+    definition = ToolDefinition(
+        name=name,
+        description=description,
+        input_model=input_model,
+        kind=kind,
+        best_for=best_for,
+        parallel_safe=parallel_safe,
+        max_attempts=max_attempts,
+        cache_ttl_seconds=cache_ttl_seconds,
+    )
+
+    def decorate(handler: ContextualToolHandler) -> FunctionTool:
+        return FunctionTool(definition=definition, handler=handler)
+
+    return decorate
+
+
+@dataclass(slots=True)
+class ToolSpec:
+    """Backward-compatible adapter for legacy one-argument handlers.
+
+    New static tools should use ``@tool`` and stateful tools should derive from
+    ``BaseTool``. Keeping this adapter allows existing integrations to migrate
+    without changing their execution semantics.
+    """
+
+    name: str
+    description: str
+    input_model: type[BaseModel]
+    handler: ToolHandler
+    kind: str = "capability"
+    best_for: str = "Use when its description directly matches the task."
+    parallel_safe: bool = True
+    max_attempts: int = 1
+    cache_ttl_seconds: float = 0
+
+    @property
+    def definition(self) -> ToolDefinition:
+        return ToolDefinition(
+            name=self.name,
+            description=self.description,
+            input_model=self.input_model,
+            kind=self.kind,
+            best_for=self.best_for,
+            parallel_safe=self.parallel_safe,
+            max_attempts=self.max_attempts,
+            cache_ttl_seconds=self.cache_ttl_seconds,
+        )
+
+    def info(self) -> ToolInfo:
+        return self.definition.info()
+
+    async def invoke(
+        self, request: BaseModel, context: ToolContext
+    ) -> ToolExecutionResult:
+        return await self.handler(request)
+
+
+# Identity and authorization context remains available as a compatibility shim
+# for older handlers. New tools receive ToolContext explicitly via invoke().
+current_tool_context: ContextVar[dict[str, Any]] = ContextVar(
+    "current_tool_context", default={}
+)
+
+
 class ToolRegistry:
     def __init__(self, *, max_parallel: int = 4, timeout_seconds: float = 45):
-        self._tools: dict[str, ToolSpec] = {}
+        self._tools: dict[str, Tool] = {}
         self._cache: dict[str, tuple[float, ToolExecutionResult]] = {}
         self._semaphore = asyncio.Semaphore(max_parallel)
         self.timeout_seconds = timeout_seconds
 
-    def register(self, spec: ToolSpec) -> None:
-        if spec.name in self._tools:
-            raise ValueError(f"Duplicate tool: {spec.name}")
-        self._tools[spec.name] = spec
+    def register(self, registered_tool: Tool) -> None:
+        if not isinstance(registered_tool, Tool):
+            raise TypeError(
+                "Tool must expose a ToolDefinition and async invoke(request, context)."
+            )
+        definition = registered_tool.definition
+        if definition.name in self._tools:
+            raise ValueError(f"Duplicate tool: {definition.name}")
+        self._tools[definition.name] = registered_tool
 
     def list(self) -> list[ToolInfo]:
-        return [tool.info() for tool in self._tools.values()]
+        return [tool.definition.info() for tool in self._tools.values()]
 
     def is_retrieval(self, name: str) -> bool:
-        tool = self._tools.get(name)
-        return bool(tool and tool.kind == "retrieval")
+        registered_tool = self._tools.get(name)
+        return bool(registered_tool and registered_tool.definition.kind == "retrieval")
 
     def retrieval_names(self) -> set[str]:
-        return {name for name, tool in self._tools.items() if tool.kind == "retrieval"}
+        return {
+            name
+            for name, registered_tool in self._tools.items()
+            if registered_tool.definition.kind == "retrieval"
+        }
 
     def planning_prompt(self) -> str:
         lines = [
@@ -81,9 +255,12 @@ class ToolRegistry:
             "- For a single-source question, one successful retrieval with at least three relevant records is normally enough; do not broaden merely to accumulate results.",
             "Available tool routing metadata:",
         ]
-        for tool in self._tools.values():
-            parallel = "parallel-safe" if tool.parallel_safe else "serial"
-            lines.append(f"- {tool.name} [{tool.kind}, {parallel}]: {tool.best_for}")
+        for registered_tool in self._tools.values():
+            definition = registered_tool.definition
+            parallel = "parallel-safe" if definition.parallel_safe else "serial"
+            lines.append(
+                f"- {definition.name} [{definition.kind}, {parallel}]: {definition.best_for}"
+            )
         return "\n".join(lines)
 
     @staticmethod
@@ -101,15 +278,22 @@ class ToolRegistry:
         )
         return f"{name}:{normalized}"
 
-    async def execute(self, name: str, arguments: dict[str, Any], *, context: dict[str, Any] | None = None) -> ToolExecutionResult:
-        spec = self._tools.get(name)
-        if spec is None:
+    async def execute(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> ToolExecutionResult:
+        registered_tool = self._tools.get(name)
+        if registered_tool is None:
             return ToolExecutionResult(
                 content=f"Tool '{name}' is not available.",
                 is_error=True,
             )
+        definition = registered_tool.definition
         try:
-            validated = spec.input_model.model_validate(arguments)
+            validated = definition.input_model.model_validate(arguments)
         except ValidationError as exc:
             return ToolExecutionResult(
                 content=f"Invalid arguments for {name}: {exc}",
@@ -122,20 +306,22 @@ class ToolRegistry:
             result.metadata = {**result.metadata, "cache_hit": True}
             return result
 
-        for attempt in range(1, max(1, spec.max_attempts) + 1):
+        tool_context = ToolContext(dict(context or {}))
+        for attempt in range(1, definition.max_attempts + 1):
             try:
                 async with self._semaphore:
-                    token = current_tool_context.set(dict(context or {}))
+                    token = current_tool_context.set(dict(tool_context.values))
                     try:
                         result = await asyncio.wait_for(
-                            spec.handler(validated), timeout=self.timeout_seconds
+                            registered_tool.invoke(validated, tool_context),
+                            timeout=self.timeout_seconds,
                         )
                     finally:
                         current_tool_context.reset(token)
                 result.metadata = {**result.metadata, "attempts": attempt}
-                if spec.cache_ttl_seconds > 0 and not result.is_error:
+                if definition.cache_ttl_seconds > 0 and not result.is_error:
                     self._cache[fingerprint] = (
-                        time.monotonic() + spec.cache_ttl_seconds,
+                        time.monotonic() + definition.cache_ttl_seconds,
                         result.model_copy(deep=True),
                     )
                 return result
@@ -155,6 +341,6 @@ class ToolRegistry:
                         "attempts": attempt,
                     },
                 )
-            if attempt < spec.max_attempts:
+            if attempt < definition.max_attempts:
                 await asyncio.sleep(min(1.0, 0.2 * 2 ** (attempt - 1)))
         return failure

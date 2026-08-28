@@ -244,8 +244,11 @@ class SkillInfo(BaseModel):
     license: str | None = None
     compatibility: str | None = None
     metadata: dict[str, str] = Field(default_factory=dict)
-    allowed_tools: list[str] = Field(default_factory=list)
+    # Agent Skills standard field: a space-separated string, preserved verbatim.
+    allowed_tools: str | None = None
+    # Runtime manifest fields used for progressive disclosure and script tools.
     scripts: list[str] = Field(default_factory=list)
+    resources: list[str] = Field(default_factory=list)
 
 
 class ToolInfo(BaseModel):

@@ -7,7 +7,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from app.db import SQLiteStore
-from app.harness.tools import current_tool_context
+from app.harness.tools import BaseTool, ToolContext, ToolDefinition
 from app.models import Evidence, SourceLocator, ToolExecutionResult
 
 
@@ -17,7 +17,7 @@ class KnowledgeBaseSearchInput(BaseModel):
     top_k: int = Field(default=8, ge=1, le=20)
 
 
-class KnowledgeBaseSearchTool:
+class KnowledgeBaseSearchTool(BaseTool[KnowledgeBaseSearchInput]):
     name = "knowledge_base_search"
     description = "Search the user's selected uploaded knowledge bases and return citation-ready document excerpts."
 
@@ -25,9 +25,20 @@ class KnowledgeBaseSearchTool:
         self.store = store
         self.embedder = embedder
 
-    async def __call__(self, request: BaseModel) -> ToolExecutionResult:
+    definition = ToolDefinition(
+        name=name,
+        description=description,
+        input_model=KnowledgeBaseSearchInput,
+        kind="retrieval",
+        best_for="Search explicitly selected uploaded knowledge bases and return document excerpts with citations.",
+        max_attempts=1,
+        cache_ttl_seconds=60,
+    )
+
+    async def invoke(
+        self, request: BaseModel, context: ToolContext
+    ) -> ToolExecutionResult:
         parsed = KnowledgeBaseSearchInput.model_validate(request)
-        context = current_tool_context.get()
         user_id = str(context.get("user_id") or "")
         if not user_id:
             return ToolExecutionResult(content="Knowledge-base search requires an authenticated user context.", is_error=True)

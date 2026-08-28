@@ -9,6 +9,7 @@ import httpx
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
 
+from app.harness.tools import BaseTool, ToolContext, ToolDefinition
 from app.models import Evidence, SourceLocator, ToolExecutionResult
 from app.tools.common import clean_text, compact_summary, content_hash, evidence_id
 
@@ -26,7 +27,7 @@ class ArxivSearchInput(BaseModel):
     )
 
 
-class ArxivSearchTool:
+class ArxivSearchTool(BaseTool[ArxivSearchInput]):
     name = "arxiv_search"
     description = (
         "Search the official arXiv metadata API for scientific preprints. "
@@ -40,7 +41,19 @@ class ArxivSearchTool:
         self._rate_lock = asyncio.Lock()
         self._last_request_at = 0.0
 
-    async def __call__(self, request: BaseModel) -> ToolExecutionResult:
+    definition = ToolDefinition(
+        name=name,
+        description=description,
+        input_model=ArxivSearchInput,
+        kind="retrieval",
+        best_for="Computer science, AI, math, physics, and other preprint-oriented research.",
+        max_attempts=1,
+        cache_ttl_seconds=900,
+    )
+
+    async def invoke(
+        self, request: BaseModel, context: ToolContext
+    ) -> ToolExecutionResult:
         params = ArxivSearchInput.model_validate(request)
         backend = "atom"
         async with self._rate_lock:

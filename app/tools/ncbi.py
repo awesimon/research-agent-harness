@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import httpx
 from pydantic import BaseModel, Field
 
+from app.harness.tools import BaseTool, ToolContext, ToolDefinition
 from app.models import Evidence, SourceLocator, ToolExecutionResult
 from app.tools.common import clean_text, compact_summary, content_hash, evidence_id
 
@@ -33,7 +34,7 @@ def _element_text(element: ET.Element | None) -> str:
     return clean_text("".join(element.itertext()))
 
 
-class PubMedSearchTool:
+class PubMedSearchTool(BaseTool[PubMedSearchInput]):
     name = "ncbi_pubmed_search"
     description = (
         "Search PubMed through NCBI's official E-utilities API and fetch article metadata "
@@ -61,7 +62,24 @@ class PubMedSearchTool:
             params["api_key"] = self.api_key
         return params
 
-    async def __call__(self, request: BaseModel) -> ToolExecutionResult:
+    definition = ToolDefinition(
+        name=name,
+        description=description,
+        input_model=PubMedSearchInput,
+        kind="retrieval",
+        best_for=(
+            "Biomedical, clinical, life-science, and PubMed-indexed literature. Use "
+            "sort='oldest' for earliest-paper questions; one successful call is normally enough. "
+            "Do not use it for company/institution publication lookup when a structured affiliation "
+            "search is required."
+        ),
+        max_attempts=2,
+        cache_ttl_seconds=900,
+    )
+
+    async def invoke(
+        self, request: BaseModel, context: ToolContext
+    ) -> ToolExecutionResult:
         params = PubMedSearchInput.model_validate(request)
         search_metadata: dict[str, str | int] = {}
         if params.sort == "oldest":

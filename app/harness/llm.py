@@ -104,14 +104,7 @@ class CompatibleLLMClient:
         if system:
             payload["system"] = system
         if tools:
-            payload["tools"] = [
-                {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.input_schema,
-                }
-                for tool in tools
-            ]
+            payload["tools"] = self._anthropic_tools(tools)
 
         response = await self._post(self._anthropic_endpoint(), payload, self._anthropic_headers())
         content_parts: list[str] = []
@@ -287,14 +280,7 @@ class CompatibleLLMClient:
         if system:
             payload["system"] = system
         if tools:
-            payload["tools"] = [
-                {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.input_schema,
-                }
-                for tool in tools
-            ]
+            payload["tools"] = self._anthropic_tools(tools)
 
         try:
             async with self.client.stream(
@@ -458,6 +444,17 @@ class CompatibleLLMClient:
                     "description": tool.description,
                     "parameters": tool.input_schema,
                 },
+            }
+            for tool in tools
+        ]
+
+    @staticmethod
+    def _anthropic_tools(tools: list[ToolInfo]) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.input_schema,
             }
             for tool in tools
         ]

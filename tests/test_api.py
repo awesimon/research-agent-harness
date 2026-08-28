@@ -36,6 +36,7 @@ def settings(tmp_path: Path) -> Settings:
         arxiv_contact_email="test@example.com",
         knowledge_storage_path=tmp_path / "knowledge",
         knowledge_max_file_size=1024 * 1024,
+        skill_sandbox_backend="unsafe-local",
     )
 
 
@@ -52,6 +53,7 @@ def test_health_tool_catalog_and_chat_endpoint(tmp_path: Path) -> None:
         assert health.json()["model"] == "test-model"
         assert {tool["name"] for tool in client.get("/api/tools").json()} == {
             "load_skill",
+            "read_skill_resource",
             "run_skill_script",
             "openalex_search",
             "arxiv_search",

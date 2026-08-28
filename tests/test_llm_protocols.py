@@ -257,3 +257,31 @@ def test_openai_stream_accumulates_tool_call_fragments_and_sends_function_schema
             },
         }
     ]
+
+
+def test_malformed_openai_tool_arguments_are_preserved_as_raw() -> None:
+    assert CompatibleLLMClient._parse_tool_arguments('{"q":') == {"_raw": '{"q":'}
+    assert CompatibleLLMClient._parse_tool_arguments('[1, 2]') == {"_raw": "[1, 2]"}
+
+
+def test_openai_and_anthropic_adapters_consume_the_same_tool_info() -> None:
+    tool = ToolInfo(
+        name="search",
+        description="Search records",
+        input_schema={
+            "type": "object",
+            "properties": {"q": {"type": "string"}},
+            "required": ["q"],
+        },
+    )
+    openai = CompatibleLLMClient._openai_tools([tool])
+    assert openai[0]["function"]["parameters"] == tool.input_schema
+
+    messages = [ChatMessage(role="user", content="find")]
+    # The Anthropic adapter has no provider-specific input model: it carries
+    # exactly the same ToolInfo fields under its wire-level names.
+    anthropic = CompatibleLLMClient._anthropic_tools([tool])
+    assert anthropic == [
+        {"name": "search", "description": "Search records", "input_schema": tool.input_schema}
+    ]
+    assert messages[0].content == "find"

@@ -36,6 +36,18 @@ def _float_env(name: str, default: float) -> float:
     return float(value) if value else default
 
 
+def _bool_env(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean")
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     llm_base_url: str
@@ -61,6 +73,18 @@ class Settings:
     embedding_api_key: str | None = None
     ocr_languages: str = "chi_sim+jpn+eng"
     ocr_mode: str = "force"
+    # Skill scripts are isolated by Docker by default. ``unsafe-local`` is an
+    # explicit development/test escape hatch and never an automatic fallback.
+    skill_sandbox_backend: str = "docker"
+    skill_sandbox_image: str = "agentic-rag-skill-sandbox:latest"
+    skill_sandbox_memory_mb: int = 256
+    skill_sandbox_cpus: float = 1.0
+    skill_sandbox_pids: int = 64
+    skill_sandbox_tmpfs_mb: int = 64
+    skill_sandbox_network_enabled: bool = False
+    skill_script_timeout_seconds: float = 30.0
+    skill_script_max_output_bytes: int = 30_000
+    skill_resource_max_bytes: int = 1_000_000
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -74,6 +98,9 @@ class Settings:
         ocr_mode = os.getenv("OCR_MODE", "force").lower()
         if ocr_mode not in {"auto", "force"}:
             raise ValueError("OCR_MODE must be 'auto' or 'force'")
+        skill_sandbox_backend = os.getenv("SKILL_SANDBOX_BACKEND", "docker").lower()
+        if skill_sandbox_backend not in {"docker", "unsafe-local"}:
+            raise ValueError("SKILL_SANDBOX_BACKEND must be 'docker' or 'unsafe-local'")
         return cls(
             llm_base_url=os.getenv(
                 "LLM_BASE_URL", "https://ark.cn-beijing.volces.com/api/coding"
@@ -115,4 +142,16 @@ class Settings:
             embedding_api_key=os.getenv("EMBEDDING_API_KEY") or None,
             ocr_languages=os.getenv("OCR_LANGUAGES", "chi_sim+jpn+eng"),
             ocr_mode=ocr_mode,
+            skill_sandbox_backend=skill_sandbox_backend,
+            skill_sandbox_image=os.getenv(
+                "SKILL_SANDBOX_IMAGE", "agentic-rag-skill-sandbox:latest"
+            ),
+            skill_sandbox_memory_mb=_int_env("SKILL_SANDBOX_MEMORY_MB", 256),
+            skill_sandbox_cpus=_float_env("SKILL_SANDBOX_CPUS", 1.0),
+            skill_sandbox_pids=_int_env("SKILL_SANDBOX_PIDS", 64),
+            skill_sandbox_tmpfs_mb=_int_env("SKILL_SANDBOX_TMPFS_MB", 64),
+            skill_sandbox_network_enabled=_bool_env("SKILL_SANDBOX_NETWORK_ENABLED", False),
+            skill_script_timeout_seconds=_float_env("SKILL_SCRIPT_TIMEOUT_SECONDS", 30.0),
+            skill_script_max_output_bytes=_int_env("SKILL_SCRIPT_MAX_OUTPUT_BYTES", 30_000),
+            skill_resource_max_bytes=_int_env("SKILL_RESOURCE_MAX_BYTES", 1_000_000),
         )

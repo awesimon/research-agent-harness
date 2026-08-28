@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field, model_validator
 
+from app.harness.tools import BaseTool, ToolContext, ToolDefinition
 from app.models import Evidence, SourceLocator, ToolExecutionResult
 from app.tools.common import clean_text, compact_summary, content_hash, evidence_id
 
@@ -44,7 +45,7 @@ class OpenAlexSearchInput(BaseModel):
         return self
 
 
-class OpenAlexSearchTool:
+class OpenAlexSearchTool(BaseTool[OpenAlexSearchInput]):
     name = "openalex_search"
     description = (
         "Search the OpenAlex scholarly works index across disciplines. It is the preferred fast "
@@ -63,7 +64,24 @@ class OpenAlexSearchTool:
         self.base_url = "https://api.openalex.org/works"
         self.institutions_url = "https://api.openalex.org/institutions"
 
-    async def __call__(self, request: BaseModel) -> ToolExecutionResult:
+    definition = ToolDefinition(
+        name=name,
+        description=description,
+        input_model=OpenAlexSearchInput,
+        kind="retrieval",
+        best_for=(
+            "Fast cross-disciplinary scholarly search, exact paper lookup, publication-date "
+            "sorting, DOI/landing pages, citation metadata, and papers constrained by an author's "
+            "organization/company affiliation. Prefer this as the general source; use institution "
+            "for organization publication requests."
+        ),
+        max_attempts=2,
+        cache_ttl_seconds=900,
+    )
+
+    async def invoke(
+        self, request: BaseModel, context: ToolContext
+    ) -> ToolExecutionResult:
         parsed = OpenAlexSearchInput.model_validate(request)
         filters: list[str] = []
         if parsed.from_year:

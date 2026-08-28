@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from app.harness.sandbox import DockerSkillSandbox, SandboxResult, UnsafeLocalSkillSandbox
 from app.harness.skills import SkillManager
 
 
@@ -45,11 +46,13 @@ allowed-tools: search fetch
     assert info.license == "Apache-2.0"
     assert info.compatibility == "Requires Python 3."
     assert info.metadata == {"author": "example", "version": "1.0"}
-    assert info.allowed_tools == ["search", "fetch"]
+    assert info.allowed_tools == "search fetch"
     assert info.scripts == ["scripts/echo.py"]
+    assert info.resources == ["scripts/echo.py"]
     assert "A test research workflow" in manager.catalog_prompt()
     assert "Always inspect evidence" not in manager.catalog_prompt()
     assert "Always inspect evidence" in manager.load("demo").content
+    assert manager.load("demo").document.startswith("---\nname: demo")
 
 
 def test_legacy_allowed_tools_list_still_loads(tmp_path: Path) -> None:
@@ -59,7 +62,7 @@ def test_legacy_allowed_tools_list_still_loads(tmp_path: Path) -> None:
   - search
 """,
     )
-    assert SkillManager(tmp_path).list()[0].allowed_tools == ["search"]
+    assert SkillManager(tmp_path).list()[0].allowed_tools == "search"
 
 
 def test_skill_name_must_match_standard_and_directory(tmp_path: Path) -> None:
@@ -95,7 +98,7 @@ print("stdin=" + sys.stdin.read())
     )
 
     result = asyncio.run(
-        SkillManager(tmp_path).run_script(
+        SkillManager(tmp_path, sandbox=UnsafeLocalSkillSandbox()).run_script(
             "demo",
             "scripts/echo.py",
             arguments=["one", "two words"],
@@ -134,7 +137,7 @@ def test_run_supported_skill_script_runtimes(
         script.chmod(script.stat().st_mode | 0o100)
 
     result = asyncio.run(
-        SkillManager(tmp_path).run_script("demo", f"scripts/{filename}", arguments=["ok"])
+        SkillManager(tmp_path, sandbox=UnsafeLocalSkillSandbox()).run_script("demo", f"scripts/{filename}", arguments=["ok"])
     )
 
     assert result.is_error is False
@@ -159,7 +162,7 @@ def test_run_skill_script_reports_nonzero_timeout_and_truncation(tmp_path: Path)
         encoding="utf-8",
     )
 
-    manager = SkillManager(tmp_path, script_timeout_seconds=0.05, max_script_output_bytes=8)
+    manager = SkillManager(tmp_path, sandbox=UnsafeLocalSkillSandbox(), script_timeout_seconds=0.05, max_script_output_bytes=8)
     failed = asyncio.run(manager.run_script("demo", "scripts/fail.py"))
     timed_out = asyncio.run(manager.run_script("demo", "scripts/slow.py"))
     truncated = asyncio.run(manager.run_script("demo", "scripts/loud.py"))
@@ -183,7 +186,7 @@ def test_run_skill_script_rejects_traversal_and_symlink_escape(tmp_path: Path) -
     outside.write_text("print('escaped')\n", encoding="utf-8")
     (scripts / "escape.py").symlink_to(outside)
 
-    manager = SkillManager(tmp_path)
+    manager = SkillManager(tmp_path, sandbox=UnsafeLocalSkillSandbox())
     traversal = asyncio.run(manager.run_script("demo", "scripts/../SKILL.md"))
     escaped = asyncio.run(manager.run_script("demo", "scripts/escape.py"))
 
@@ -192,3 +195,146 @@ def test_run_skill_script_rejects_traversal_and_symlink_escape(tmp_path: Path) -
     assert escaped.is_error is True
     assert escaped.metadata["reason"] == "invalid_script"
     assert manager.list()[0].scripts == []
+
+
+def test_read_skill_resource_is_on_demand_and_confined(tmp_path: Path) -> None:
+    skill_dir = write_skill(tmp_path)
+    (skill_dir / "references").mkdir()
+    (skill_dir / "references" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    (skill_dir / "assets").mkdir()
+    (skill_dir / "assets" / "icon.bin").write_bytes(b"\x00\xff")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    (skill_dir / "references" / "escape.txt").symlink_to(outside)
+    manager = SkillManager(tmp_path, sandbox=UnsafeLocalSkillSandbox(), max_resource_bytes=10)
+
+    text = manager.read_resource("demo", "references/guide.md")
+    binary = manager.read_resource("demo", "assets/icon.bin")
+    traversal = manager.read_resource("demo", "references/../SKILL.md")
+    escaped = manager.read_resource("demo", "references/escape.txt")
+
+    assert text.is_error is False
+    assert text.content == "# Guide\n"
+    assert text.metadata["encoding"] == "utf-8"
+    assert binary.is_error is False
+    assert binary.metadata["encoding"] == "base64"
+    assert traversal.is_error is True
+    assert escaped.is_error is True
+
+
+def test_default_skill_manager_fails_closed_when_docker_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    skill_dir = write_skill(tmp_path)
+    scripts = skill_dir / "scripts"
+    scripts.mkdir()
+    (scripts / "echo.py").write_text("print('must not run locally')\n", encoding="utf-8")
+    monkeypatch.setattr("app.harness.sandbox.shutil.which", lambda name: None)
+
+    result = asyncio.run(SkillManager(tmp_path).run_script("demo", "scripts/echo.py"))
+
+    assert result.is_error is True
+    assert result.metadata["backend"] == "docker"
+    assert result.metadata["reason"] == "sandbox_unavailable"
+    assert "must not run locally" not in result.content
+
+
+def test_skill_resource_size_limit(tmp_path: Path) -> None:
+    skill_dir = write_skill(tmp_path)
+    (skill_dir / "references").mkdir()
+    (skill_dir / "references" / "large.txt").write_text("123456", encoding="utf-8")
+    result = SkillManager(tmp_path, max_resource_bytes=3).read_resource("demo", "references/large.txt")
+    assert result.is_error is True
+    assert result.metadata["reason"] == "resource_too_large"
+
+
+def test_skill_frontmatter_rejects_blank_compatibility_and_catalog_is_metadata_only(tmp_path: Path) -> None:
+    write_skill(tmp_path, frontmatter="compatibility: '   '\n")
+    with pytest.raises(ValueError, match="compatibility"):
+        SkillManager(tmp_path)
+
+
+def test_skill_document_preserves_frontmatter_and_instructions_are_body_only(tmp_path: Path) -> None:
+    skill_dir = write_skill(tmp_path, frontmatter="license: MIT\n")
+    skill = SkillManager(tmp_path).load("demo")
+    assert skill.document == (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    assert skill.instructions.startswith("# Instructions")
+    assert "name: demo" not in skill.instructions
+
+
+def test_docker_sandbox_command_is_restricted(tmp_path: Path) -> None:
+    sandbox = DockerSkillSandbox()
+    script = tmp_path / "demo" / "scripts" / "run.py"
+    command = sandbox._container_command(script, "/skill/scripts/run.py", ["one", "two"])
+    assert command == ["python3", "/skill/scripts/run.py", "one", "two"]
+    assert sandbox.config.network_enabled is False
+
+
+def test_sandbox_result_contains_execution_metadata() -> None:
+    result = SandboxResult(
+        returncode=0,
+        stdout=b"ok",
+        stdout_bytes=2,
+        stdout_truncated=False,
+        reason="completed",
+        backend="unsafe-local",
+    )
+    assert result.backend == "unsafe-local"
+    assert result.reason == "completed"
+    assert result.stdout_bytes == 2
+
+
+def test_docker_sandbox_command_is_restricted(tmp_path: Path) -> None:
+    sandbox = DockerSkillSandbox()
+    script = tmp_path / "demo" / "scripts" / "run.py"
+    command = sandbox._container_command(script, "/skill/scripts/run.py", ["one", "two"])
+    assert command == ["python3", "/skill/scripts/run.py", "one", "two"]
+    assert sandbox.config.network_enabled is False
+
+
+def test_sandbox_result_contains_execution_metadata() -> None:
+    result = SandboxResult(
+        returncode=0,
+        stdout=b"ok",
+        stdout_bytes=2,
+        stdout_truncated=False,
+        reason="completed",
+        backend="unsafe-local",
+    )
+    assert result.backend == "unsafe-local"
+    assert result.reason == "completed"
+    assert result.stdout_bytes == 2
+
+
+def test_docker_sandbox_builds_fail_closed_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    skill_dir = tmp_path / "demo"
+    scripts = skill_dir / "scripts"
+    scripts.mkdir(parents=True)
+    script = scripts / "run.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    async def fake_run_process(command, **kwargs):
+        captured["command"] = command
+        captured["kwargs"] = kwargs
+        return SandboxResult(returncode=0, backend="docker")
+
+    monkeypatch.setattr("app.harness.sandbox.shutil.which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr("app.harness.sandbox._run_process", fake_run_process)
+    result = asyncio.run(
+        DockerSkillSandbox().run(
+            skill_root=skill_dir,
+            script_path=script,
+            arguments=[],
+            stdin=None,
+            timeout_seconds=1,
+            max_output_bytes=100,
+        )
+    )
+
+    command = captured["command"]
+    assert result.reason == "completed"
+    assert isinstance(command, list)
+    for flag in ("--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "--memory", "--cpus", "--tmpfs", "--user", "65534:65534", "--mount"):
+        assert flag in command
+    assert any(isinstance(item, str) and item.startswith("type=bind,") for item in command)
+    assert captured["kwargs"]["env"]["PATH"]
+    assert "LLM_API_KEY" not in captured["kwargs"]["env"]

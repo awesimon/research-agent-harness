@@ -24,8 +24,9 @@ from app.harness.context import ContextCompiler
 from app.harness.llm import CompatibleLLMClient, LLMClient
 from app.harness.loop import AgentHarness
 from app.harness.security import EvidenceAuthorizer, PublicEvidenceAuthorizer
+from app.harness.sandbox import DockerSandboxConfig, DockerSkillSandbox, UnsafeLocalSkillSandbox
 from app.harness.skills import SkillManager
-from app.harness.tools import ToolRegistry, ToolSpec
+from app.harness.tools import ToolContext, ToolRegistry, tool
 from app.models import (
     ChatRequest,
     ChatResponse,
@@ -57,6 +58,11 @@ class RunSkillScriptInput(BaseModel):
     script: str = Field(description="Relative path returned by load_skill, such as scripts/extract.py")
     arguments: list[str] = Field(default_factory=list, max_length=64)
     stdin: str | None = Field(default=None, max_length=100_000)
+
+
+class ReadSkillResourceInput(BaseModel):
+    skill: str = Field(description="Exact skill name from the available skills catalog")
+    path: str = Field(description="Relative resource path, such as references/method.md or assets/schema.json")
 
 
 class WorkspaceCreateInput(BaseModel):
@@ -284,9 +290,27 @@ def create_app(
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     store = store or SQLiteStore(settings.database_path)
+    if settings.skill_sandbox_backend == "docker":
+        sandbox = DockerSkillSandbox(
+            DockerSandboxConfig(
+                image=settings.skill_sandbox_image,
+                memory_mb=settings.skill_sandbox_memory_mb,
+                cpus=settings.skill_sandbox_cpus,
+                pids_limit=settings.skill_sandbox_pids,
+                tmpfs_mb=settings.skill_sandbox_tmpfs_mb,
+                network_enabled=settings.skill_sandbox_network_enabled,
+            )
+        )
+    elif settings.skill_sandbox_backend == "unsafe-local":
+        sandbox = UnsafeLocalSkillSandbox()
+    else:  # Defensive guard for Settings instances constructed outside from_env.
+        raise ValueError("Unsupported skill sandbox backend")
     skills = SkillManager(
         settings.skills_path,
-        script_timeout_seconds=min(30.0, max(0.1, settings.tool_timeout_seconds * 0.9)),
+        sandbox=sandbox,
+        script_timeout_seconds=settings.skill_script_timeout_seconds,
+        max_script_output_bytes=settings.skill_script_max_output_bytes,
+        max_resource_bytes=settings.skill_resource_max_bytes,
     )
     authorizer = authorizer or PublicEvidenceAuthorizer()
     llm_client = llm or CompatibleLLMClient(
@@ -308,31 +332,56 @@ def create_app(
         timeout_seconds=settings.tool_timeout_seconds,
     )
 
-    async def load_skill(request: BaseModel) -> ToolExecutionResult:
+    @tool(
+        name="load_skill",
+        description="Load the complete standard SKILL.md document for one relevant installed skill.",
+        input_model=LoadSkillInput,
+        kind="workflow",
+        best_for="Load once only when a listed skill clearly matches the user's requested workflow.",
+        parallel_safe=False,
+    )
+    async def load_skill(request: BaseModel, _context: ToolContext) -> ToolExecutionResult:
         parsed = LoadSkillInput.model_validate(request)
         try:
             skill = skills.load(parsed.name)
         except KeyError as exc:
             return ToolExecutionResult(content=str(exc), is_error=True)
-        script_help = ""
-        if skill.info.scripts:
-            script_help = (
-                "\n\nAvailable executable skill resources (invoke with run_skill_script):\n- "
-                + "\n- ".join(skill.info.scripts)
-            )
         return ToolExecutionResult(
-            content=(
-                f"Loaded skill '{skill.info.name}'. Follow this playbook for the current task:\n\n"
-                f"{skill.content}{script_help}"
-            ),
+            content=skill.document,
             metadata={
                 "skill": skill.info.name,
                 "allowed_tools": skill.info.allowed_tools,
                 "scripts": skill.info.scripts,
+                "resources": skill.info.resources,
             },
         )
 
-    async def run_skill_script(request: BaseModel) -> ToolExecutionResult:
+    @tool(
+        name="read_skill_resource",
+        description="Read one relative file from a loaded skill's references, assets, or scripts resources on demand.",
+        kind="workflow",
+        input_model=ReadSkillResourceInput,
+        best_for="Read a specific skill resource only when the loaded SKILL.md instructions refer to it.",
+        parallel_safe=True,
+    )
+    async def read_skill_resource(request: BaseModel, _context: ToolContext) -> ToolExecutionResult:
+        parsed = ReadSkillResourceInput.model_validate(request)
+        return skills.read_resource(parsed.skill, parsed.path)
+
+    @tool(
+        name="run_skill_script",
+        description=(
+            "Run one exact script from a loaded skill through the configured isolated sandbox. "
+            "The default Docker sandbox disables network access, mounts the skill read-only, "
+            "drops Linux capabilities, and fails closed if Docker is unavailable. Supports Python, "
+            "sh/bash, Node.js, and executable shebang scripts."
+        ),
+        input_model=RunSkillScriptInput,
+        kind="workflow",
+        best_for="Execute an exact scripts/... resource listed by load_skill when the skill instructions require it.",
+        parallel_safe=False,
+    )
+    async def run_skill_script(request: BaseModel, _context: ToolContext) -> ToolExecutionResult:
         parsed = RunSkillScriptInput.model_validate(request)
         return await skills.run_script(
             parsed.skill,
@@ -341,92 +390,15 @@ def create_app(
             stdin=parsed.stdin,
         )
 
-    registry.register(
-        ToolSpec(
-            name="load_skill",
-            description="Load the full instructions and resource manifest for one relevant installed skill.",
-            input_model=LoadSkillInput,
-            handler=load_skill,
-            kind="workflow",
-            best_for="Load once only when a listed skill clearly matches the user's requested workflow.",
-            parallel_safe=False,
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="run_skill_script",
-            description=(
-                "Run one script from a loaded skill's scripts/ directory without a shell. "
-                "Supports Python, sh/bash, Node.js, and executable shebang scripts."
-            ),
-            input_model=RunSkillScriptInput,
-            handler=run_skill_script,
-            kind="workflow",
-            best_for="Execute an exact scripts/... resource listed by load_skill when the skill instructions require it.",
-            parallel_safe=False,
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name=openalex_tool.name,
-            description=openalex_tool.description,
-            input_model=OpenAlexSearchInput,
-            handler=openalex_tool,
-            kind="retrieval",
-            best_for=(
-                "Fast cross-disciplinary scholarly search, exact paper lookup, publication-date "
-                "sorting, DOI/landing pages, citation metadata, and papers constrained by an author's "
-                "organization/company affiliation. Prefer this as the general source; use institution "
-                "for organization publication requests."
-            ),
-            max_attempts=2,
-            cache_ttl_seconds=900,
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name=arxiv_tool.name,
-            description=arxiv_tool.description,
-            input_model=ArxivSearchInput,
-            handler=arxiv_tool,
-            kind="retrieval",
-            best_for="Computer science, AI, math, physics, and other preprint-oriented research.",
-            # Atom-to-HTML fallback already happens inside this handler.
-            max_attempts=1,
-            cache_ttl_seconds=900,
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name=pubmed_tool.name,
-            description=pubmed_tool.description,
-            input_model=PubMedSearchInput,
-            handler=pubmed_tool,
-            kind="retrieval",
-            best_for=(
-                "Biomedical, clinical, life-science, and PubMed-indexed literature. Use "
-                "sort='oldest' for earliest-paper questions; one successful call is normally enough. "
-                "Do not use it for company/institution publication lookup when a structured affiliation "
-                "search is required."
-            ),
-            max_attempts=2,
-            cache_ttl_seconds=900,
-        )
-    )
+    registry.register(load_skill)
+    registry.register(read_skill_resource)
+    registry.register(run_skill_script)
+    registry.register(openalex_tool)
+    registry.register(arxiv_tool)
+    registry.register(pubmed_tool)
     ingestion = IngestionManager(store=store, settings=settings)
     knowledge_search_tool = KnowledgeBaseSearchTool(store=store, embedder=ingestion.embedder)
-    registry.register(
-        ToolSpec(
-            name=knowledge_search_tool.name,
-            description=knowledge_search_tool.description,
-            input_model=KnowledgeBaseSearchInput,
-            handler=knowledge_search_tool,
-            kind="retrieval",
-            best_for="Search explicitly selected uploaded knowledge bases and return document excerpts with citations.",
-            max_attempts=1,
-            cache_ttl_seconds=60,
-        )
-    )
+    registry.register(knowledge_search_tool)
     harness = AgentHarness(
         llm=llm_client,
         tools=registry,

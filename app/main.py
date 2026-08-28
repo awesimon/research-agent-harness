@@ -52,6 +52,13 @@ class LoadSkillInput(BaseModel):
     name: str = Field(description="Exact skill name from the available skills catalog")
 
 
+class RunSkillScriptInput(BaseModel):
+    skill: str = Field(description="Exact skill name from the available skills catalog")
+    script: str = Field(description="Relative path returned by load_skill, such as scripts/extract.py")
+    arguments: list[str] = Field(default_factory=list, max_length=64)
+    stdin: str | None = Field(default=None, max_length=100_000)
+
+
 class WorkspaceCreateInput(BaseModel):
     # SaaS clients create a project group by title. ``path`` remains available
     # for the dormant local-workspace flow so it can be re-enabled later.
@@ -277,7 +284,10 @@ def create_app(
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     store = store or SQLiteStore(settings.database_path)
-    skills = SkillManager(settings.skills_path)
+    skills = SkillManager(
+        settings.skills_path,
+        script_timeout_seconds=min(30.0, max(0.1, settings.tool_timeout_seconds * 0.9)),
+    )
     authorizer = authorizer or PublicEvidenceAuthorizer()
     llm_client = llm or CompatibleLLMClient(
         base_url=settings.llm_base_url,
@@ -304,22 +314,55 @@ def create_app(
             skill = skills.load(parsed.name)
         except KeyError as exc:
             return ToolExecutionResult(content=str(exc), is_error=True)
+        script_help = ""
+        if skill.info.scripts:
+            script_help = (
+                "\n\nAvailable executable skill resources (invoke with run_skill_script):\n- "
+                + "\n- ".join(skill.info.scripts)
+            )
         return ToolExecutionResult(
             content=(
                 f"Loaded skill '{skill.info.name}'. Follow this playbook for the current task:\n\n"
-                f"{skill.content}"
+                f"{skill.content}{script_help}"
             ),
-            metadata={"skill": skill.info.name, "allowed_tools": skill.info.allowed_tools},
+            metadata={
+                "skill": skill.info.name,
+                "allowed_tools": skill.info.allowed_tools,
+                "scripts": skill.info.scripts,
+            },
+        )
+
+    async def run_skill_script(request: BaseModel) -> ToolExecutionResult:
+        parsed = RunSkillScriptInput.model_validate(request)
+        return await skills.run_script(
+            parsed.skill,
+            parsed.script,
+            arguments=parsed.arguments,
+            stdin=parsed.stdin,
         )
 
     registry.register(
         ToolSpec(
             name="load_skill",
-            description="Load the full instructions for one relevant installed skill.",
+            description="Load the full instructions and resource manifest for one relevant installed skill.",
             input_model=LoadSkillInput,
             handler=load_skill,
             kind="workflow",
             best_for="Load once only when a listed skill clearly matches the user's requested workflow.",
+            parallel_safe=False,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="run_skill_script",
+            description=(
+                "Run one script from a loaded skill's scripts/ directory without a shell. "
+                "Supports Python, sh/bash, Node.js, and executable shebang scripts."
+            ),
+            input_model=RunSkillScriptInput,
+            handler=run_skill_script,
+            kind="workflow",
+            best_for="Execute an exact scripts/... resource listed by load_skill when the skill instructions require it.",
             parallel_safe=False,
         )
     )

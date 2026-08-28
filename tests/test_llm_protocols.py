@@ -125,3 +125,135 @@ def test_anthropic_stream_normalizes_reasoning_text_and_tool_calls() -> None:
     assert final.tool_calls[0].arguments == {"q": "rag"}
     assert final.usage == {"input_tokens": 11, "output_tokens": 9}
     assert requests[0]["thinking"] == {"type": "enabled"}
+
+
+def test_openai_stream_accumulates_tool_call_fragments_and_sends_function_schema() -> None:
+    from types import SimpleNamespace
+
+    requests: list[dict] = []
+
+    def tool_delta(*, index, call_id, name, arguments):
+        return SimpleNamespace(
+            index=index,
+            id=call_id,
+            function=SimpleNamespace(name=name, arguments=arguments),
+        )
+
+    chunks = [
+        SimpleNamespace(
+            id="chatcmpl-test",
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    finish_reason=None,
+                    delta=SimpleNamespace(
+                        content=None,
+                        reasoning_content=None,
+                        model_extra={},
+                        tool_calls=[
+                            tool_delta(
+                                index=0,
+                                call_id="call-1",
+                                name="sea",
+                                arguments='{"q":',
+                            )
+                        ],
+                    ),
+                )
+            ],
+        ),
+        SimpleNamespace(
+            id="chatcmpl-test",
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    finish_reason="tool_calls",
+                    delta=SimpleNamespace(
+                        content=None,
+                        reasoning_content=None,
+                        model_extra={},
+                        tool_calls=[
+                            tool_delta(
+                                index=0,
+                                call_id=None,
+                                name="rch",
+                                arguments='"rag"}',
+                            )
+                        ],
+                    ),
+                )
+            ],
+        ),
+        SimpleNamespace(
+            id="chatcmpl-test",
+            usage=SimpleNamespace(prompt_tokens=12, completion_tokens=7),
+            choices=[],
+        ),
+    ]
+
+    class FakeStream:
+        def __init__(self, values):
+            self.values = iter(values)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self.values)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    class FakeCompletions:
+        async def create(self, **request):
+            requests.append(request)
+            return FakeStream(chunks)
+
+    async def scenario():
+        llm = CompatibleLLMClient(
+            base_url="https://example.test/v1",
+            api_key="test",
+            model="test",
+            api_style="openai",
+        )
+        llm._openai_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=FakeCompletions())
+        )
+        return [
+            chunk
+            async for chunk in llm.stream(
+                [ChatMessage(role="user", content="question")],
+                [
+                    ToolInfo(
+                        name="search",
+                        description="Search records",
+                        input_schema={
+                            "type": "object",
+                            "properties": {"q": {"type": "string"}},
+                            "required": ["q"],
+                        },
+                    )
+                ],
+            )
+        ]
+
+    result = asyncio.run(scenario())
+    final = result[-1].response
+    assert final is not None
+    assert final.stop_reason == "tool_calls"
+    assert final.tool_calls == [ToolCall(id="call-1", name="search", arguments={"q": "rag"})]
+    assert final.usage == {"input_tokens": 12, "output_tokens": 7}
+    assert requests[0]["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                "name": "search",
+                "description": "Search records",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                    "required": ["q"],
+                },
+            },
+        }
+    ]

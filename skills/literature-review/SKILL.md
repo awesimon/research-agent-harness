@@ -1,9 +1,7 @@
 ---
 name: literature-review
 description: Search, compare, and synthesize scientific literature with traceable primary-source citations.
-allowed_tools:
-  - arxiv_search
-  - ncbi_pubmed_search
+allowed-tools: arxiv_search ncbi_pubmed_search
 ---
 # Literature review workflow
 

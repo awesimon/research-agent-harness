@@ -241,7 +241,11 @@ class WorkspaceSummary(BaseModel):
 class SkillInfo(BaseModel):
     name: str
     description: str
+    license: str | None = None
+    compatibility: str | None = None
+    metadata: dict[str, str] = Field(default_factory=dict)
     allowed_tools: list[str] = Field(default_factory=list)
+    scripts: list[str] = Field(default_factory=list)
 
 
 class ToolInfo(BaseModel):

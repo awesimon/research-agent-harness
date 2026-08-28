@@ -344,15 +344,14 @@ Create `skills/<name>/SKILL.md`:
 ---
 name: my-workflow
 description: When and why the agent should use this workflow.
-allowed_tools:
-  - search
+allowed-tools: search
 ---
 # Workflow
 
 Detailed instructions loaded only when the agent calls `load_skill`.
 ```
 
-Only skill metadata is placed in the initial system context. Full instructions are progressively disclosed through the `load_skill` tool.
+Only skill metadata is placed in the initial system context. Full instructions are progressively disclosed through the `load_skill` tool. Standard optional `scripts/`, `references/`, and `assets/` directories may live beside `SKILL.md`. Scripts discovered under `scripts/` are listed by `load_skill` and can be executed with `run_skill_script`; paths are constrained to that directory, invoked without a shell, time-limited, and output-limited. Python, sh/bash, Node.js, and executable shebang scripts are supported. Skill packages are trusted code: this harness does not provide an OS/container sandbox or block script network access.
 
 ## Citation guarantees and limits
 

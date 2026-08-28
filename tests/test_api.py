@@ -1,4 +1,5 @@
 from pathlib import Path
+import asyncio
 import json
 import time
 
@@ -51,6 +52,7 @@ def test_health_tool_catalog_and_chat_endpoint(tmp_path: Path) -> None:
         assert health.json()["model"] == "test-model"
         assert {tool["name"] for tool in client.get("/api/tools").json()} == {
             "load_skill",
+            "run_skill_script",
             "openalex_search",
             "arxiv_search",
             "ncbi_pubmed_search",
@@ -514,3 +516,36 @@ def test_user_identity_headers_are_validated_and_uploads_use_hashed_storage_part
         file_id = uploaded.json()["id"]
         assert list((tmp_path / "knowledge").rglob(f"{file_id}*"))
         assert not (tmp_path / "knowledge" / "tenant").exists()
+
+
+def test_registered_skill_script_tool_executes_discovered_script(tmp_path: Path) -> None:
+    skill_dir = tmp_path / "skills" / "demo"
+    scripts = skill_dir / "scripts"
+    scripts.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Run a deterministic demo script when requested.
+---
+Run `scripts/echo.py` with the requested value.
+""",
+        encoding="utf-8",
+    )
+    (scripts / "echo.py").write_text(
+        "import sys\nprint('value=' + sys.argv[1])\n",
+        encoding="utf-8",
+    )
+    app = create_app(settings=settings(tmp_path), llm=SimpleLLM())
+
+    loaded = asyncio.run(app.state.tools.execute("load_skill", {"name": "demo"}))
+    executed = asyncio.run(
+        app.state.tools.execute(
+            "run_skill_script",
+            {"skill": "demo", "script": "scripts/echo.py", "arguments": ["ok"]},
+        )
+    )
+
+    assert loaded.is_error is False
+    assert "scripts/echo.py" in loaded.content
+    assert executed.is_error is False
+    assert "value=ok" in executed.content
